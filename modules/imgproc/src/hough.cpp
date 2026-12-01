@@ -146,7 +146,7 @@ HoughLinesStandard( InputArray src, OutputArray lines, int type,
     int numrho = cvRound(((max_rho - min_rho) + 1) / rho);
 
 #if defined HAVE_IPP && IPP_VERSION_X100 >= 810 && !IPP_DISABLE_HOUGH
-    if (type == CV_32FC2 && CV_IPP_CHECK_COND)
+    if (type == CV_32FC2 && threshold > 0 && CV_IPP_CHECK_COND)
     {
         IppiSize srcSize = { width, height };
         IppPointPolar delta = { rho, theta };
@@ -556,7 +556,7 @@ HoughLinesProbabilistic( Mat& image,
     int numrho = cvRound(((width + height) * 2 + 1) / rho);
 
 #if defined HAVE_IPP && IPP_VERSION_X100 >= 810 && !IPP_DISABLE_HOUGH
-    CV_IPP_CHECK()
+    if (threshold > 0 && CV_IPP_CHECK_COND)
     {
         IppiSize srcSize = { width, height };
         IppPointPolar delta = { rho, theta };
@@ -979,7 +979,7 @@ void HoughLines( InputArray _image, OutputArray lines,
 
     CV_Check(rho, std::isfinite((float)rho) && (float)rho > 0, "rho must be positive and finite");
     CV_Check(theta, std::isfinite((float)theta) && (float)theta > 0, "theta must be positive and finite");
-    CV_CheckGT(threshold, 0, "threshold must be greater than 0");
+    CV_CheckGE(threshold, 0, "threshold must be non-negative");
     CV_CheckGE(max_theta, min_theta, "max_theta must be greater than min_theta");
 
     if (_image.empty())
@@ -1013,7 +1013,7 @@ void HoughLinesP(InputArray _image, OutputArray _lines,
 
     CV_Check(rho, std::isfinite((float)rho) && (float)rho > 0, "rho must be positive and finite");
     CV_Check(theta, std::isfinite((float)theta) && (float)theta > 0, "theta must be positive and finite");
-    CV_CheckGT(threshold, 0, "threshold must be greater than 0");
+    CV_CheckGE(threshold, 0, "threshold must be non-negative");
     CV_Check(minLineLength, std::isfinite(minLineLength) && minLineLength >= 0, "minLineLength out of range");
     CV_Check(maxGap, std::isfinite(maxGap) && maxGap >= 0, "maxGap out of range");
 
@@ -2357,7 +2357,8 @@ static void HoughCircles( InputArray _image, OutputArray _circles,
 
     CV_Assert(!_image.empty() && _image.type() == CV_8UC1 && (_image.isMat() || _image.isUMat()));
 
-    if( dp <= 0 || minDist <= 0 || param1 <= 0)
+    // written as !(x > 0), so that NaN is rejected as well
+    if( !(dp > 0) || !(minDist > 0) || !(param1 > 0) )
         CV_Error( Error::StsOutOfRange, "dp, min_dist and canny_threshold must be all positive numbers" );
 
     switch( method )
@@ -2367,7 +2368,7 @@ static void HoughCircles( InputArray _image, OutputArray _circles,
         int cannyThresh = cvRound(param1), accThresh = cvRound(param2), kernelSize = cvRound(param3);
         minRadius = std::max(0, minRadius);
 
-        if( param2 <= 0 )
+        if( !(param2 > 0) )
             CV_Error( Error::StsOutOfRange, "acc_threshold must be a positive number" );
 
         if(maxCircles < 0)
@@ -2394,7 +2395,7 @@ static void HoughCircles( InputArray _image, OutputArray _circles,
         break;
     case HOUGH_GRADIENT_ALT:
         {
-            if( param2 >= 1 )
+            if( !(param2 < 1) )
                 CV_Error( Error::StsOutOfRange, "when using HOUGH_GRADIENT_ALT method, param2 parameter must be smaller than 1.0" );
 
             std::vector<EstimatedCircle> circles;

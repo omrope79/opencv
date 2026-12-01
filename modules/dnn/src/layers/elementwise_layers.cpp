@@ -160,6 +160,14 @@ struct IntSignOp
     }
 };
 
+struct IntReluOp
+{
+    template<typename T> static inline T apply(T x)
+    {
+        return x < 0 ? T(0) : x;
+    }
+};
+
 template<typename Body> static inline void blockedParallelFor(size_t total, Body&& body)
 {
     const size_t BLOCK_SIZE = 1 << 16;
@@ -732,6 +740,17 @@ struct ReLUFunctor : public BaseFunctor
 #endif
 
     int64 getFLOPSPerElement() const { return 1; }
+};
+
+template<>
+struct ElementWiseIntDispatch<ReLUFunctor>
+{
+    static inline bool supports(const ReLUFunctor& func, int depth) { return func.slope == 0.f && isIntegerDepth(depth); }
+
+    static inline bool apply(const ReLUFunctor& func, const Mat& src, Mat& dst)
+    {
+        return func.slope == 0.f && intUnaryDispatch<IntReluOp>(src, dst);
+    }
 };
 
 struct ReLU6Functor : public BaseFunctor
@@ -2791,29 +2810,12 @@ struct SoftplusFunctor : public BaseDefaultFunctor<SoftplusFunctor>
         return backendId == DNN_BACKEND_OPENCV || backendId == DNN_BACKEND_CUDA;
     }
 
-    inline float calculate(float x) const
-    {
-        return log1p(exp(x));
-    }
-
     void apply(const float* srcptr, float* dstptr, int stripeStart, int len, size_t planeSize, int cn0, int cn1) const
     {
         CV_UNUSED(stripeStart);
+        const auto fn = cv::dnn::getActivationFunc(ACTIV_SOFTPLUS);
         for (int cn = cn0; cn < cn1; cn++, srcptr += planeSize, dstptr += planeSize)
-        {
-            int i = 0;
-#if (CV_SIMD || CV_SIMD_SCALABLE)
-            const int vlanes = VTraits<v_float32>::vlanes();
-            v_float32 one = vx_setall_f32(1.f);
-            for (; i <= len - vlanes; i += vlanes)
-            {
-                v_float32 x = vx_load(srcptr + i);
-                vx_store(dstptr + i, v_log(v_add(one, v_exp(x))));
-            }
-#endif
-            for (; i < len; i++)
-                dstptr[i] = calculate(srcptr[i]);
-        }
+            fn(srcptr, dstptr, len, nullptr);
     }
 
 #ifdef HAVE_CUDA

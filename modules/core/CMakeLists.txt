@@ -111,6 +111,13 @@ endif()
 if(ITT_INCLUDE_DIRS)
   ocv_module_include_directories(${ITT_INCLUDE_DIRS})
 endif()
+if(HAVE_SME_INTRINSICS)
+  # Only the streaming-mode GEMM kernels are built with the SME flags.
+  set_property(SOURCE ${CMAKE_CURRENT_SOURCE_DIR}/src/gemm/gemm_sme.cpp APPEND_STRING PROPERTY COMPILE_FLAGS " ${CPU_SME_FLAGS_ON}")
+  foreach(_f gemm_sme.cpp gemm_engine.cpp gemm_pack.cpp)
+    ocv_append_source_file_compile_definitions(${CMAKE_CURRENT_SOURCE_DIR}/src/gemm/${_f} "CV_GEMM_HAVE_SME=1")
+  endforeach()
+endif()
 if(HAVE_POSIX_MEMALIGN)
   ocv_append_source_file_compile_definitions(${CMAKE_CURRENT_SOURCE_DIR}/src/alloc.cpp "HAVE_POSIX_MEMALIGN=1")
 endif()
@@ -191,6 +198,17 @@ ocv_target_link_libraries(${the_module} PRIVATE
     "${ITT_LIBRARIES}"
     "${OPENCV_HAL_LINKER_LIBS}"
 )
+
+if(HAVE_HIP)
+  # the HIP backend of the non-CPU HAL: the kernels are HIP, backend_hip.cpp is plain C++
+  target_sources(${the_module} PRIVATE "${CMAKE_CURRENT_LIST_DIR}/src/hip/accel_kernels.hip")
+  # the precompiled header would force-include precomp.hpp, and with it CUDA's runtime headers
+  set_source_files_properties("${CMAKE_CURRENT_LIST_DIR}/src/accel/backend_hip.cpp"
+    PROPERTIES SKIP_PRECOMPILE_HEADERS ON)
+  ocv_target_link_libraries(${the_module} PRIVATE hip::host)
+  # with the HIP language enabled, CMake treats ROCm's lib directory as implicit and leaves it out of RUNPATH
+  set_property(TARGET ${the_module} APPEND PROPERTY BUILD_RPATH "${hip_LIB_INSTALL_DIR}")
+endif()
 
 if(OPENCV_DISABLE_THREAD_SUPPORT)
   ocv_target_compile_definitions(${the_module} PUBLIC "OPENCV_DISABLE_THREAD_SUPPORT=1")
