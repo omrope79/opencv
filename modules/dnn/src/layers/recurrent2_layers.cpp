@@ -900,7 +900,7 @@ class LSTM2LayerImpl CV_FINAL : public LSTM2Layer
 #ifdef HAVE_MLAS
                 packedWxMlas.resize(numDirs);
 #endif
-                const bool engine = gemmUseEngine(1, N, weightBlobs[0].cols, true);
+                const bool engine = gemmEngineEnabled();  // constant Wx: the engine takes it on AArch64
                 if (engine)
                     engineWx.resize(numDirs);
                 for (int d = 0; d < numDirs; d++)
