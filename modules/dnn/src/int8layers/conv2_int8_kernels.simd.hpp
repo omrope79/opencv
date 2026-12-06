@@ -93,6 +93,20 @@ template<bool INT32_OUT> using ConvInt8Out = std::conditional_t<INT32_OUT, int32
     } \
 }
 
+// x holds the 8 input channels of pixel e in lanes 0-1 and of pixel o in lanes 2-3. The lane
+// form of SDOT reads them in place, so the pixels need no broadcast.
+#define CONV_NEON_MAC2(e, o, x_) { \
+    int8x16_t x = veorq_s8(x_, v_xor); \
+    s##e##_lo = vdotq_laneq_s32(s##e##_lo, wg0, x, 0); \
+    s##e##_hi = vdotq_laneq_s32(s##e##_hi, wg1, x, 0); \
+    s##e##_lo = vdotq_laneq_s32(s##e##_lo, wg2, x, 1); \
+    s##e##_hi = vdotq_laneq_s32(s##e##_hi, wg3, x, 1); \
+    s##o##_lo = vdotq_laneq_s32(s##o##_lo, wg0, x, 2); \
+    s##o##_hi = vdotq_laneq_s32(s##o##_hi, wg1, x, 2); \
+    s##o##_lo = vdotq_laneq_s32(s##o##_lo, wg2, x, 3); \
+    s##o##_hi = vdotq_laneq_s32(s##o##_hi, wg3, x, 3); \
+}
+
 template<bool INT32_OUT>
 static void convInt8BlockNEON(const void* inp_, const void* residual_,
                               void* out_, const ConvState& cs,
@@ -234,22 +248,10 @@ static void convInt8BlockNEON(const void* inp_, const void* residual_,
                         int8x16_t wg3 = vld1q_s8(wptr + 48);
 
                         const int8_t* ip = inpptr;
-                        #define CONV_NEON_MAC_1x1(j) { \
-                            int8x16_t x_lo = veorq_s8(vreinterpretq_s8_s32( \
-                                vdupq_n_s32(*(const int32_t*)&ip[0])), v_xor); \
-                            int8x16_t x_hi = veorq_s8(vreinterpretq_s8_s32( \
-                                vdupq_n_s32(*(const int32_t*)&ip[4])), v_xor); \
-                            s##j##_lo = vdotq_s32(s##j##_lo, x_lo, wg0); \
-                            s##j##_hi = vdotq_s32(s##j##_hi, x_lo, wg1); \
-                            s##j##_lo = vdotq_s32(s##j##_lo, x_hi, wg2); \
-                            s##j##_hi = vdotq_s32(s##j##_hi, x_hi, wg3); \
-                            ip += C0; \
-                        }
-                        CONV_NEON_MAC_1x1(0); CONV_NEON_MAC_1x1(1);
-                        CONV_NEON_MAC_1x1(2); CONV_NEON_MAC_1x1(3);
-                        CONV_NEON_MAC_1x1(4); CONV_NEON_MAC_1x1(5);
-                        CONV_NEON_MAC_1x1(6); CONV_NEON_MAC_1x1(7);
-                        #undef CONV_NEON_MAC_1x1
+                        CONV_NEON_MAC2(0, 1, vld1q_s8(ip));
+                        CONV_NEON_MAC2(2, 3, vld1q_s8(ip + 2 * C0));
+                        CONV_NEON_MAC2(4, 5, vld1q_s8(ip + 4 * C0));
+                        CONV_NEON_MAC2(6, 7, vld1q_s8(ip + 6 * C0));
 
                         inpptr += iplanesize;
                     }
@@ -279,22 +281,10 @@ static void convInt8BlockNEON(const void* inp_, const void* residual_,
                         int8x16_t wg2 = vld1q_s8(wptr + 32);
                         int8x16_t wg3 = vld1q_s8(wptr + 48);
                         const int8_t* ip = inpptr;
-                        #define CONV_NEON_MAC_T(j) { \
-                            int8x16_t x_lo = veorq_s8(vreinterpretq_s8_s32( \
-                                vdupq_n_s32(*(const int32_t*)&ip[0])), v_xor); \
-                            int8x16_t x_hi = veorq_s8(vreinterpretq_s8_s32( \
-                                vdupq_n_s32(*(const int32_t*)&ip[4])), v_xor); \
-                            s##j##_lo = vdotq_s32(s##j##_lo, x_lo, wg0); \
-                            s##j##_hi = vdotq_s32(s##j##_hi, x_lo, wg1); \
-                            s##j##_lo = vdotq_s32(s##j##_lo, x_hi, wg2); \
-                            s##j##_hi = vdotq_s32(s##j##_hi, x_hi, wg3); \
-                            ip += C0; \
-                        }
-                        CONV_NEON_MAC_T(0); CONV_NEON_MAC_T(1);
-                        CONV_NEON_MAC_T(2); CONV_NEON_MAC_T(3);
-                        CONV_NEON_MAC_T(4); CONV_NEON_MAC_T(5);
-                        CONV_NEON_MAC_T(6); CONV_NEON_MAC_T(7);
-                        #undef CONV_NEON_MAC_T
+                        CONV_NEON_MAC2(0, 1, vld1q_s8(ip));
+                        CONV_NEON_MAC2(2, 3, vld1q_s8(ip + 2 * C0));
+                        CONV_NEON_MAC2(4, 5, vld1q_s8(ip + 4 * C0));
+                        CONV_NEON_MAC2(6, 7, vld1q_s8(ip + 6 * C0));
                         inpptr += iplanesize;
                     }
                     CONV_NEON_STORE(0); CONV_NEON_STORE(1);
@@ -411,16 +401,7 @@ static void convInt8BlockNEON(const void* inp_, const void* residual_,
                 int32x4_t s6_lo = vbias_lo, s6_hi = vbias_hi;
                 int32x4_t s7_lo = vbias_lo, s7_hi = vbias_hi;
 
-                #define CONV_NEON_MAC(j) { \
-                    int8x16_t x_lo = veorq_s8(vreinterpretq_s8_s32( \
-                        vdupq_n_s32(*(const int32_t*)&inptr[(j)][0])), v_xor); \
-                    int8x16_t x_hi = veorq_s8(vreinterpretq_s8_s32( \
-                        vdupq_n_s32(*(const int32_t*)&inptr[(j)][4])), v_xor); \
-                    s##j##_lo = vdotq_s32(s##j##_lo, x_lo, wg0); \
-                    s##j##_hi = vdotq_s32(s##j##_hi, x_lo, wg1); \
-                    s##j##_lo = vdotq_s32(s##j##_lo, x_hi, wg2); \
-                    s##j##_hi = vdotq_s32(s##j##_hi, x_hi, wg3); \
-                }
+                #define CONV_NEON_LOAD2(e, o) vcombine_s8(vld1_s8(inptr[e]), vld1_s8(inptr[o]))
 
                 if (all_inner) {
                     for (int i = 0; i < ksize_l; i++) {
@@ -440,10 +421,10 @@ static void convInt8BlockNEON(const void* inp_, const void* residual_,
                             int8x16_t wg2 = vld1q_s8(wptr + 32);
                             int8x16_t wg3 = vld1q_s8(wptr + 48);
 
-                            CONV_NEON_MAC(0); CONV_NEON_MAC(1);
-                            CONV_NEON_MAC(2); CONV_NEON_MAC(3);
-                            CONV_NEON_MAC(4); CONV_NEON_MAC(5);
-                            CONV_NEON_MAC(6); CONV_NEON_MAC(7);
+                            CONV_NEON_MAC2(0, 1, CONV_NEON_LOAD2(0, 1));
+                            CONV_NEON_MAC2(2, 3, CONV_NEON_LOAD2(2, 3));
+                            CONV_NEON_MAC2(4, 5, CONV_NEON_LOAD2(4, 5));
+                            CONV_NEON_MAC2(6, 7, CONV_NEON_LOAD2(6, 7));
 
                             for (int j = 0; j < SPAT_BLOCK_SIZE; j++)
                                 inptr[j] += iplanesize_l;
@@ -477,17 +458,17 @@ static void convInt8BlockNEON(const void* inp_, const void* residual_,
                             int8x16_t wg2 = vld1q_s8(wptr + 32);
                             int8x16_t wg3 = vld1q_s8(wptr + 48);
 
-                            CONV_NEON_MAC(0); CONV_NEON_MAC(1);
-                            CONV_NEON_MAC(2); CONV_NEON_MAC(3);
-                            CONV_NEON_MAC(4); CONV_NEON_MAC(5);
-                            CONV_NEON_MAC(6); CONV_NEON_MAC(7);
+                            CONV_NEON_MAC2(0, 1, CONV_NEON_LOAD2(0, 1));
+                            CONV_NEON_MAC2(2, 3, CONV_NEON_LOAD2(2, 3));
+                            CONV_NEON_MAC2(4, 5, CONV_NEON_LOAD2(4, 5));
+                            CONV_NEON_MAC2(6, 7, CONV_NEON_LOAD2(6, 7));
 
                             for (int j = 0; j < SPAT_BLOCK_SIZE; j++)
                                 inptr[j] += inpstep[j];
                         }
                     }
                 }
-                #undef CONV_NEON_MAC
+                #undef CONV_NEON_LOAD2
 
                 CONV_NEON_STORE(0); CONV_NEON_STORE(1);
                 CONV_NEON_STORE(2); CONV_NEON_STORE(3);
@@ -556,6 +537,7 @@ static void convInt8BlockNEON(const void* inp_, const void* residual_,
 }
 #undef CONV_NEON_STORE
 #undef CONV_NEON_STORE32
+#undef CONV_NEON_MAC2
 #endif // CV_NEON && CV_NEON_DOT
 
 #if CV_RVV
