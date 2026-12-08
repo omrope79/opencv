@@ -3,8 +3,6 @@
 
 namespace cv { namespace dnn {
 
-// elements per parallel_for_ stripe
-static const double PARALLEL_GRANULARITY = 65536;
 
 class GatherNDLayerImpl CV_FINAL : public GatherNDLayer
 {
