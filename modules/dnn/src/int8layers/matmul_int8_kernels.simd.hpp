@@ -100,6 +100,22 @@ static CV_ALWAYS_INLINE void macStep(v_int32 (&acc)[MR][MMI8_NV], const int8_t* 
             acc[i][j] = dot4(av, b[j], acc[i][j]);
     }
 }
+
+#if CV_NEON && defined(CV_NEON_DOT) && CV_NEON_DOT
+#define MMI8_USE_LANE 1
+// packed group L of 4: the lane form of SDOT takes the 4 bytes of row i from lane L of x[i]
+template<int L, int MR>
+static CV_ALWAYS_INLINE void macStepLane(v_int32 (&acc)[MR][MMI8_NV], const int8_t* bp,
+                                         const int8x16_t (&x)[MR])
+{
+    int8x16_t b[MMI8_NV];
+    for (int j = 0; j < MMI8_NV; j++)
+        b[j] = vld1q_s8(bp + L * MMI8_PSTEP + j * 16);
+    for (int i = 0; i < MR; i++)
+        for (int j = 0; j < MMI8_NV; j++)
+            acc[i][j].val = vdotq_laneq_s32(acc[i][j].val, b[j], x[i], L);
+}
+#endif
 #endif
 
 #if MMI8_USE_VNNI && !CV_SIMD512
@@ -241,6 +257,21 @@ static void gemmTile(const uchar* A, size_t lda, int r, int mr, const int8_t* bp
                 acc[i][j] = vx_setzero_s32();
 
         int k = 0;
+#ifdef MMI8_USE_LANE
+        // one 16-byte load per row covers 4 packed groups
+        for (; k + 4 * MMI8_KR <= K; k += 4 * MMI8_KR, bp += 4 * MMI8_PSTEP) {
+            int8x16_t x[MR];
+            for (int i = 0; i < MR; i++) {
+                x[i] = vld1q_s8((const int8_t*)a[i] + k);
+                if constexpr (XOR)
+                    x[i] = veorq_s8(x[i], vxor.val);
+            }
+            macStepLane<0, MR>(acc, bp, x);
+            macStepLane<1, MR>(acc, bp, x);
+            macStepLane<2, MR>(acc, bp, x);
+            macStepLane<3, MR>(acc, bp, x);
+        }
+#endif
         for (; k + MMI8_KR <= K; k += MMI8_KR, bp += MMI8_PSTEP)
             macStep<MR, XOR>(acc, bp, a, k, vxor);
         for (int i = 0; i < MR; i++)
