@@ -1263,6 +1263,34 @@ TEST(minEnclosingPolygon, pentagon)
     }
 }
 
+TEST(minEnclosingPolygon, regression_31366_int_points)
+{
+    std::vector<cv::Point> ptsInt = { {0, 0}, {10, 0}, {12, 6}, {5, 10}, {-2, 6} };
+    std::vector<cv::Point2f> ptsFloat(ptsInt.begin(), ptsInt.end());
+
+    std::vector<cv::Point2f> kgonInt, kgonFloat;
+    double areaInt = 0.0;
+    double areaFloat = 0.0;
+
+    EXPECT_NO_THROW(areaInt = minEnclosingConvexPolygon(ptsInt, kgonInt, 4));
+    EXPECT_NO_THROW(areaFloat = minEnclosingConvexPolygon(ptsFloat, kgonFloat, 4));
+    EXPECT_EQ(kgonInt.size(), (size_t)4);
+    EXPECT_NEAR(areaInt, areaFloat, 1e-4);
+
+    // 1-channel Nx2 CV_32S matrix and n == k case
+    cv::Mat ptsMat(4, 2, CV_32SC1);
+    ptsMat.at<int>(0, 0) = 0;  ptsMat.at<int>(0, 1) = 0;
+    ptsMat.at<int>(1, 0) = 10; ptsMat.at<int>(1, 1) = 0;
+    ptsMat.at<int>(2, 0) = 10; ptsMat.at<int>(2, 1) = 10;
+    ptsMat.at<int>(3, 0) = 0;  ptsMat.at<int>(3, 1) = 10;
+
+    std::vector<cv::Point2f> kgonMat;
+    double areaMat = 0.0;
+    EXPECT_NO_THROW(areaMat = minEnclosingConvexPolygon(ptsMat, kgonMat, 4));
+    EXPECT_EQ(kgonMat.size(), (size_t)4);
+    EXPECT_NEAR(areaMat, 100.0, 1e-4);
+}
+
 TEST(Imgproc_minAreaRect, reproducer_21482)
 {
     const int N = 4;
@@ -1363,6 +1391,23 @@ INSTANTIATE_TEST_CASE_P(Imgproc, convexHull_monotonous,
         ),
         testing::Bool()
 ));
+
+TEST(Imgproc_isContourConvex, large_int_coordinates)
+{
+    // Coordinates > sqrt(INT_MAX) (~46340) overflow 32-bit int cross products dx * dy0
+    const int s = 50000;
+    std::vector<Point> convexCCW = { Point(0, 0), Point(s, 0), Point(s, s), Point(0, s) };
+    std::vector<Point> convexCW  = { Point(0, 0), Point(0, s), Point(s, s), Point(s, 0) };
+    std::vector<Point> nonConvex = { Point(0, 0), Point(s, 0), Point(s / 2, s / 2), Point(s, s), Point(0, s) };
+    EXPECT_TRUE(cv::isContourConvex(convexCCW));
+    EXPECT_TRUE(cv::isContourConvex(convexCW));
+    EXPECT_FALSE(cv::isContourConvex(nonConvex));
+
+    // Also verify float precision path and edge cases
+    std::vector<Point2f> convexFloat = { Point2f(0.f, 0.f), Point2f(50000.f, 0.f), Point2f(50000.f, 50000.f), Point2f(0.f, 50000.f) };
+    EXPECT_TRUE(cv::isContourConvex(convexFloat));
+    EXPECT_FALSE(cv::isContourConvex(std::vector<Point>{ Point(0, 0), Point(s, 0), Point(2 * s, 0) }));
+}
 
 }} // namespace
 
