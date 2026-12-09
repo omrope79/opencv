@@ -25,6 +25,13 @@ void convInt8Block(const void* inp_, const void* residual_,
                    const int8_t* activLUT,
                    bool inputIsU8, bool int32Out);
 
+// Depthwise 3x3 / 5x5 on dot products. Packs the weights into dwWeights on first use;
+// false if this build or the layer shape is not covered.
+bool convInt8DepthwiseDot(const void* inp_, const void* residual_, void* out_, const ConvState& cs,
+                          const void* weights_, Mat& dwWeights, const int* bias, const int* biasVNNI_,
+                          const float* multiplier, int inp_zp, int out_zp, const int8_t* activLUT,
+                          bool inputIsU8, bool int32Out);
+
 // VNNI kernel of the legacy int8 convolution layer (im2col + GEMM).
 // Only the AVX_VNNI and AVX512_CLX builds of this file define it.
 void fastConvVNNI( const int8_t* weights, size_t wstep, const int* bias,
@@ -1012,6 +1019,173 @@ static inline void dwStoreNEON(ConvInt8Out<INT32_OUT>* optr, const int8_t* rptr,
     }
 }
 #endif
+
+#if CV_NEON && defined(CV_NEON_DOT) && CV_NEON_DOT
+// Depthwise 3x3/5x5 on SDOT over 4 taps: entry u of a padded row holds each channel's columns S*u..S*u+3.
+// u8 input is flipped to s8 and the bias takes 128 * the weight sum.
+template<bool INT32_OUT, int KS, int S>
+static void convInt8DepthwiseNEON(const int8_t* inp, const int8_t* residual, ConvInt8Out<INT32_OUT>* out,
+                                  const ConvState& cs, const int8_t* wpk, const int* wsum, const int* bias,
+                                  const float* multiplier, int inp_zp, int out_zp, const int8_t* activLUT,
+                                  bool inputIsU8)
+{
+    constexpr int C0 = 8, NG = (KS + 3) / 4;
+    const MatShape &is = cs.inpshape, &os = cs.outshape;
+    const int N = os[0], K = os.channels(), K1 = (K + C0 - 1) / C0, C1 = (is.channels() + C0 - 1) / C0;
+    const int H = os[2], W = os[3], Hi = is[2], Wi = is[3];
+    const int padT = cs.pads[1], padL = cs.pads[2];
+    // entries of a rewritten row: output pixel x, tap group gi reads entry x + gi * 4 / S
+    constexpr int GS = 4 / S;
+    const int WB = (W + 7) / 8 * 8, Wt = WB + GS * (NG - 1), Wr = (Wt - 1) * S + 4;
+    const size_t iplane = (size_t)Hi * Wi * C0, oplane = (size_t)H * W * C0;
+    const int nthreads = std::max(1, getNumThreads());
+    const int wanted = std::max(1, (nthreads * 4 + N * K1 - 1) / (N * K1));
+    const int rowsPerTask = std::max(1, (H + wanted - 1) / wanted), ntiles = (H + rowsPerTask - 1) / rowsPerTask;
+    constexpr int R = KS + S - 1;  // ring of rewritten rows: one output row needs KS, the next adds S
+    const uint8_t flipb = inputIsU8 ? 0x80 : 0;
+    const uint64_t zpword = 0x0101010101010101ULL * (uint8_t)(inp_zp ^ flipb);
+    const uint8x16_t flip = vdupq_n_u8(flipb);
+    // gathers channel c's 4 columns into bytes 4c..4c+3
+    static const uint8_t tidx[32] = {0, 8, 16, 24, 1, 9, 17, 25, 2, 10, 18, 26, 3, 11, 19, 27,
+                                     4, 12, 20, 28, 5, 13, 21, 29, 6, 14, 22, 30, 7, 15, 23, 31};
+    const uint8x16_t ti0 = vld1q_u8(tidx), ti1 = vld1q_u8(tidx + 16);
+
+    parallel_for_(Range(0, N * K1 * ntiles), [&](const Range& range) {
+        AutoBuffer<uint64_t> raw_(Wr);
+        AutoBuffer<int8_t> tbuf_((size_t)R * Wt * 32 + 16);
+        uint64_t* raw = raw_.data();
+        int8_t* tbuf = alignPtr(tbuf_.data(), 16);
+        for (int task = range.start; task < range.end; task++) {
+            const int nk = task / ntiles, tile = task - nk * ntiles, n = nk / K1, k1 = nk - n * K1;
+            const int y0 = tile * rowsPerTask, y1 = std::min(H, y0 + rowsPerTask);
+            const int g0 = k1 * C0, ng = std::min(C0, K - g0);
+
+            const int8_t (*wq)[NG][32] = (const int8_t (*)[NG][32])(wpk + (size_t)k1 * KS * NG * 32);
+            alignas(16) int32_t bbuf[C0] = {0};
+            alignas(16) float mbuf[C0] = {0};
+            for (int j = 0; j < ng; j++) {
+                bbuf[j] = bias[g0 + j] + 128 * wsum[g0 + j];
+                mbuf[j] = multiplier[g0 + j];
+            }
+            const int32x4_t vb0 = vld1q_s32(bbuf), vb1 = vld1q_s32(bbuf + 4);
+            const float32x4_t m0 = vld1q_f32(mbuf), m1 = vld1q_f32(mbuf + 4);
+            const float32x4_t vzp = vdupq_n_f32((float)out_zp);
+
+            const uint64_t* src = (const uint64_t*)(inp + (size_t)(n * C1 + k1) * iplane);
+            const int yi0 = y0 * S - padT;
+            const int xl = std::min(Wr, padL), xr = std::max(xl, std::min(Wr, padL + Wi));
+            auto rewriteRow = [&](int r) {
+                const int yi = yi0 + r;
+                const bool inside = (unsigned)yi < (unsigned)Hi;
+                for (int x = 0; x < (inside ? xl : Wr); x++) raw[x] = zpword;
+                if (inside) {
+                    const uint8_t* s8 = (const uint8_t*)(src + (size_t)yi * Wi);
+                    int x = xl;
+                    for (; x + 2 <= xr; x += 2)
+                        vst1q_u8((uint8_t*)(raw + x), veorq_u8(vld1q_u8(s8 + (x - xl) * 8), flip));
+                    if (x < xr)
+                        vst1_u8((uint8_t*)(raw + x), veor_u8(vld1_u8(s8 + (x - xl) * 8), vget_low_u8(flip)));
+                    for (x = xr; x < Wr; x++) raw[x] = zpword;
+                }
+                uint8_t* t = (uint8_t*)tbuf + (size_t)(r % R) * Wt * 32;
+                for (int u = 0; u < Wt; u++, t += 32) {
+                    const uint8x16x2_t c4 = vld1q_u8_x2((const uint8_t*)(raw + u * S));
+                    vst1q_u8(t, vqtbl2q_u8(c4, ti0));
+                    vst1q_u8(t + 16, vqtbl2q_u8(c4, ti1));
+                }
+            };
+            for (int r = 0; r < KS - S; r++) rewriteRow(r);
+
+            ConvInt8Out<INT32_OUT>* outbase = out + (size_t)(n * K1 + k1) * oplane;
+            const int8_t* resbase = residual ? residual + (size_t)(n * K1 + k1) * oplane : nullptr;
+            for (int y = y0; y < y1; y++) {
+                const int r0 = (y - y0) * S;
+                for (int r = r0 + KS - S; r < r0 + KS; r++) rewriteRow(r);
+                for (int xb = 0; xb < W; xb += 8) {
+                    int32x4_t a00 = vb0, a01 = vb1, a10 = vb0, a11 = vb1, a20 = vb0, a21 = vb1;
+                    int32x4_t a30 = vb0, a31 = vb1, a40 = vb0, a41 = vb1, a50 = vb0, a51 = vb1;
+                    int32x4_t a60 = vb0, a61 = vb1, a70 = vb0, a71 = vb1;
+                    for (int ky = 0; ky < KS; ky++) {
+                        const int8_t* tr = tbuf + ((size_t)((r0 + ky) % R) * Wt + xb) * 32;
+                        for (int gi = 0; gi < NG; gi++) {
+                            const int8x16_t wl = vld1q_s8(wq[ky][gi]), wh = vld1q_s8(wq[ky][gi] + 16);
+                            const int8_t* q = tr + gi * GS * 32;
+                            #define DW_DOT(j) a##j##0 = vdotq_s32(a##j##0, vld1q_s8(q + (j) * 32), wl); \
+                                              a##j##1 = vdotq_s32(a##j##1, vld1q_s8(q + (j) * 32 + 16), wh);
+                            DW_DOT(0) DW_DOT(1) DW_DOT(2) DW_DOT(3) DW_DOT(4) DW_DOT(5) DW_DOT(6) DW_DOT(7)
+                            #undef DW_DOT
+                        }
+                    }
+                    const int nx = std::min(8, W - xb);
+                    const size_t p = (size_t)y * W + xb;
+                    #define DW_ST(j) if (j < nx) dwStoreNEON<INT32_OUT>(outbase + (p + j) * C0, \
+                        resbase ? resbase + (p + j) * C0 : nullptr, a##j##0, a##j##1, m0, m1, vzp, activLUT, inputIsU8, ng);
+                    DW_ST(0) DW_ST(1) DW_ST(2) DW_ST(3) DW_ST(4) DW_ST(5) DW_ST(6) DW_ST(7)
+                    #undef DW_ST
+                }
+            }
+        }
+    });
+}
+
+// Weights as [8-channel block][ky][tap group][channel][4 taps], zero past the kernel, then the
+// int32 weight sum of each channel.
+static void packDepthwiseDot(const int8_t* wdata, int K, int KS, int C1Max, Mat& dst)
+{
+    const int K1 = (K + 7) / 8, NG = (KS + 3) / 4, KK = KS * KS;
+    const size_t wbytes = (size_t)K1 * KS * NG * 32;
+    dst.create(1, (int)(wbytes + (size_t)K1 * 8 * sizeof(int)), CV_8S);
+    dst.setTo(Scalar::all(0));
+    int8_t* wq = dst.ptr<int8_t>();
+    int* wsum = (int*)(wq + wbytes);
+    for (int g = 0; g < K; g++) {
+        const int k1 = g / 8, j = g % 8;
+        for (int i = 0; i < KK; i++) {
+            const int w = wdata[((size_t)g * KK + i) * C1Max * 64 + (size_t)j * 8];
+            const int ky = i / KS, kx = i - ky * KS;
+            wq[(((size_t)k1 * KS + ky) * NG + kx / 4) * 32 + (j / 4) * 16 + (j % 4) * 4 + kx % 4] = (int8_t)w;
+            wsum[g] += w;
+        }
+    }
+}
+#endif
+
+bool convInt8DepthwiseDot(const void* inp_, const void* residual_, void* out_, const ConvState& cs,
+                          const void* weights_, Mat& dwWeights, const int* bias, const int* biasVNNI_,
+                          const float* multiplier, int inp_zp, int out_zp, const int8_t* activLUT,
+                          bool inputIsU8, bool int32Out)
+{
+#if CV_NEON && defined(CV_NEON_DOT) && CV_NEON_DOT
+    static const bool enabled = utils::getConfigurationParameterBool("OPENCV_DNN_INT8_DW_FAST", true);
+    const int ks = cs.kshape[1], s = cs.strides[1];
+    if (!enabled || !weights_ || !cs.depthwise || cs.nspatialdims != 2 || cs.inpshape.dims != 5 ||
+        cs.outshape.dims != 5 || cs.inpshape.back() != 8 || cs.kshape[2] != ks || cs.strides[2] != s ||
+        cs.dilations[1] != 1 || cs.dilations[2] != 1 || (ks != 3 && ks != 5) || (s != 1 && s != 2))
+        return false;
+    const int K = cs.outshape.channels(), K1 = (K + 7) / 8;
+    if (dwWeights.empty())
+        packDepthwiseDot((const int8_t*)weights_, K, ks, cs.wshape[3], dwWeights);
+    const int8_t* wq = dwWeights.ptr<int8_t>();
+    const int* wsum = (const int*)(wq + (size_t)K1 * ks * ((ks + 3) / 4) * 32);
+    const int* b = biasVNNI_ ? biasVNNI_ : bias;
+    const int8_t* i8 = (const int8_t*)inp_;
+    const int8_t* r8 = (const int8_t*)residual_;
+    #define DW_RUN(T, KS_, S_) convInt8DepthwiseNEON<T, KS_, S_>(i8, r8, (ConvInt8Out<T>*)out_, cs, wq, wsum, b, \
+                                   multiplier, inp_zp, out_zp, activLUT, inputIsU8)
+    #define DW_RUN2(T) if (ks == 3) { if (s == 1) DW_RUN(T, 3, 1); else DW_RUN(T, 3, 2); } \
+                       else { if (s == 1) DW_RUN(T, 5, 1); else DW_RUN(T, 5, 2); }
+    if (int32Out) { DW_RUN2(true) } else { DW_RUN2(false) }
+    #undef DW_RUN2
+    #undef DW_RUN
+    return true;
+#else
+    CV_UNUSED(inp_); CV_UNUSED(residual_); CV_UNUSED(out_); CV_UNUSED(cs); CV_UNUSED(weights_);
+    CV_UNUSED(dwWeights); CV_UNUSED(bias); CV_UNUSED(biasVNNI_); CV_UNUSED(multiplier); CV_UNUSED(inp_zp);
+    CV_UNUSED(out_zp); CV_UNUSED(activLUT); CV_UNUSED(inputIsU8); CV_UNUSED(int32Out);
+    return false;
+#endif
+}
+
 
 // INT8 depthwise convolution kernel (ngroups==K==C, Kg==Cg==1).
 template<bool INT32_OUT>

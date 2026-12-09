@@ -27,6 +27,13 @@ void convInt8Block(const void* inp_, const void* residual_,
                    const int8_t* activLUT,
                    bool inputIsU8, bool int32Out);
 
+// Depthwise 3x3 / 5x5 int8 conv on dot products, with the arguments of convInt8Block. Returns false
+// when it does not apply. dwWeights caches the weights packed for it.
+bool convInt8DepthwiseDot(const void* inp, const void* residual, void* out, const ConvState& cs,
+                          const void* weights, Mat& dwWeights, const int* bias, const int* biasVNNI,
+                          const float* multiplier, int inp_zp, int out_zp, const int8_t* activLUT,
+                          bool inputIsU8, bool int32Out);
+
 // AVX-VNNI kernel of the legacy int8 convolution layer. Built only when CMake found
 // a toolchain that can encode AVX-VNNI, so ask CV_CPU_HAS_SUPPORT_AVX_VNNI before
 // calling it: it is a compile-time 0 when the path was not built and a runtime CPU
