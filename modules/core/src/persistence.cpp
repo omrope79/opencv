@@ -6,6 +6,7 @@
 #include "persistence.hpp"
 #include "persistence_impl.hpp"
 #include "persistence_base64_encoding.hpp"
+#include <cerrno>
 #include <unordered_map>
 #include <iterator>
 
@@ -78,6 +79,17 @@ char* itoa( int64_t _val, char* buffer, int /*radix*/, bool _signed)
         *--ptr = '-';
 
     return ptr;
+}
+
+int64_t strToInt64( const char* str, char** endptr )
+{
+    if( *str == '-' )
+        return strtoll( str, endptr, 0 );
+    errno = 0;
+    uint64_t val = strtoull( str, endptr, 0 );
+    if( errno == ERANGE )
+        return INT64_MAX;
+    return (int64_t)val;
 }
 
 char* doubleToString( char* buf, size_t bufSize, double value, bool explicitZero )
@@ -1130,7 +1142,13 @@ void FileStorage::Impl::write(const String &key, double value) {
 
 void FileStorage::Impl::write(const String &key, const String &value) {
     CV_Assert(write_mode);
-    getEmitter().write(key.c_str(), value.c_str(), false);
+    // The reader of YAML files turns the bare words true, false and null into a boolean and an empty
+    // node (whatever the header says), so a string with such a text has to be quoted. Booleans are
+    // written through the same emitter call as the bare words, so they must not be quoted.
+    const int format = fmt & FileStorage::FORMAT_MASK;
+    const bool quote = (format == FileStorage::FORMAT_YAML || format == FileStorage::FORMAT_YAML_1_0) &&
+                       (value == "true" || value == "false" || value == "null");
+    getEmitter().write(key.c_str(), value.c_str(), quote);
 }
 
 void FileStorage::Impl::writeRawData(const std::string &dt, const void *_data, size_t len) {
@@ -2853,7 +2871,7 @@ FileNodeIterator& FileNodeIterator::readRaw( const String& fmt, void* _data0, si
                             data += sizeof(uint64_t);
                             break;
                         case CV_64S:
-                            *(int64_t*)data = (int64_t)round(std::max(fval, 0.));
+                            *(int64_t*)data = saturate_cast<int64_t>(fval);
                             data += sizeof(int64_t);
                             break;
                         case CV_64F:

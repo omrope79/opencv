@@ -29,6 +29,26 @@ static std::string _tf(TString filename, bool required = true)
     return findDataFile(std::string("dnn/onnx/") + filename, required);
 }
 
+TEST(Test_ONNX_importer, lpNormalizationSmallAndZeroSlices)
+{
+    const MatShape dims({2, 2, 3});
+    float data[] = {3.e-6f, 0, 0, 0, 0, 0, 4.e-6f, 0, 0, 0, 0, 0};
+    Mat input(dims, CV_32F, data);
+    for (bool l2 : {false, true})
+    {
+        const std::string name = l2 ? "test_l2normalization_axis_0" : "test_l1normalization_axis_last";
+        Net net = readNetFromONNX(_tf("conformance/node/" + name + "/model.onnx"), ENGINE_OPENCV);
+        net.setInput(input);
+        Mat output = net.forward();
+        Mat expected(dims, CV_32F, Scalar(0));
+        expected.ptr<float>()[0] = l2 ? 0.6f : 1.f;
+        expected.ptr<float>()[6] = l2 ? 0.8f : 1.f;
+        ASSERT_EQ(output.shape(), expected.shape());
+        ASSERT_TRUE(checkRange(output));
+        EXPECT_LT(cvtest::norm(output, expected, NORM_INF), 1e-6);
+    }
+}
+
 static Mat sdpaReference(const Mat& Q, const Mat& KT, const Mat& V, float scale)
 {
     CV_Assert(Q.dims == 4 && KT.dims == 4 && V.dims == 4);
@@ -823,6 +843,30 @@ TEST_P(Test_ONNX_layers, Power)
     testONNXModels("pow2", npy, 0, 0, false, false);
 }
 
+// An int64 base keeps its type, so x^0.5 must truncate sqrt(x), not round the exponent to 0.
+TEST_P(Test_ONNX_layers, PowIntBaseFloatExponent)
+{
+    testONNXModels("pow_int_base_float_exp", npy, 0, 0, false, true, 2);
+}
+
+// A single constant exponent (as in Florence-2): (r^2)^1.5 must give r^3 exactly, not r^3 - 1.
+TEST_P(Test_ONNX_layers, PowIntBaseScalarExponent)
+{
+    testONNXModels("pow_int_base_scalar_exp", npy, 0, 0, false, true, 1);
+}
+
+// A repeated initializer name must not abort the import; the last definition wins, as in onnxruntime.
+TEST_P(Test_ONNX_layers, DuplicateInitializer)
+{
+    testONNXModels("duplicate_initializer");
+}
+
+// The graph simplifier must see the last definition too: the first one would make this a GELU.
+TEST_P(Test_ONNX_layers, DuplicateInitializerSimplifier)
+{
+    testONNXModels("duplicate_initializer_gelu");
+}
+
 TEST_P(Test_ONNX_layers, Exp)
 {
     if (backend == DNN_BACKEND_INFERENCE_ENGINE_NN_BUILDER_2019)
@@ -1588,6 +1632,20 @@ TEST_P(Test_ONNX_layers, Split_sizes_0d)
     if (backend == DNN_BACKEND_INFERENCE_ENGINE_NGRAPH)
         applyTestTag(CV_TEST_TAG_DNN_SKIP_IE_NGRAPH);
     testONNXModels("split_sizes");
+}
+
+// Sequence ops are lowered to Split2, Slice2 and Concat2 at import.
+TEST_P(Test_ONNX_layers, SequenceOps)
+{
+    if (backend != DNN_BACKEND_OPENCV && backend != DNN_BACKEND_CUDA)
+        throw SkipTestException("The new engine runs only the OpenCV and CUDA backends");
+    testONNXModels("split_to_sequence_static");
+    testONNXModels("split_to_sequence_runtime_split");
+    testONNXModels("split_to_sequence_nokeepdims");
+    testONNXModels("split_to_sequence_scalar");
+    testONNXModels("sequence_loop_concat");
+    testONNXModels("sequence_insert_new_axis");
+    testONNXModels("sequence_if_branches");
 }
 
 TEST_P(Test_ONNX_layers, Slice)
@@ -3901,6 +3959,17 @@ TEST_P(Test_ONNX_layers, MultiHeadAttention_KeyPaddingMaskInGraph) {
 // instead of one silently overriding the other - see the mask_add branch in parseMultiHeadAttention.
 TEST_P(Test_ONNX_layers, MultiHeadAttention_KeyPaddingMaskAndAttentionBias) {
     testONNXModels("multi_head_attention_key_padding_mask_attention_bias", npy, 1e-4, 1e-3, false, true, 5);
+}
+
+// com.microsoft RotaryEmbedding takes position_ids second, unlike ONNX-23 where it comes last.
+TEST_P(Test_ONNX_layers, RotaryEmbeddingMS_3dInferHeads) {
+    testONNXModels("rotary_embedding_ms_3d_infer_heads", npy, 0, 0, false, true, 4);
+}
+TEST_P(Test_ONNX_layers, RotaryEmbeddingMS_4dInterleaved) {
+    testONNXModels("rotary_embedding_ms_4d_interleaved", npy, 0, 0, false, true, 4);
+}
+TEST_P(Test_ONNX_layers, RotaryEmbeddingMS_StartPositionRotaryDim) {
+    testONNXModels("rotary_embedding_ms_start_position_rotary_dim", npy, 0, 0, false, true, 4);
 }
 
 // Batch + multi-head, square attention (B=2, H=4, S_q=S_kv=16, D=D_v=32).

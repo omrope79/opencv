@@ -415,6 +415,8 @@ The function can also be emulated with a matrix expression, for example:
     ...
     A.row(0) = A.row(1)*2 + A.row(2);
 @endcode
+@note CV_Bool inputs are not supported: scaling a logical value is not meaningful. Convert the
+inputs to another type first.
 @param src1 first input array.
 @param alpha scale factor for the first array.
 @param src2 second input array of the same size and type as src1.
@@ -1826,9 +1828,9 @@ CV_EXPORTS_W bool checkRange(InputArray a, bool quiet = true, CV_OUT Point* pos 
 /** @brief Replaces NaNs (Not-a-Number values) in a matrix with the specified value.
 
 This function modifies the input matrix in-place.
-The input matrix must be of type `CV_16F`, `CV_16BF`, `CV_32F` or `CV_64F`; other types are not supported.
+The input matrix must be of type `CV_16F`, `CV_16BF`, `CV_32F`, `CV_64F`, `CV_8F_E4M3FN` or `CV_8F_E4M3FNUZ`; other types are not supported.
 
-@param a Input/output matrix (CV_16F, CV_16BF, CV_32F or CV_64F type).
+@param a Input/output matrix (CV_16F, CV_16BF, CV_32F, CV_64F, CV_8F_E4M3FN or CV_8F_E4M3FNUZ type).
 @param val Value used to replace NaNs (defaults to 0).
 */
 CV_EXPORTS_W void patchNaNs(InputOutputArray a, double val = 0);
@@ -1836,7 +1838,7 @@ CV_EXPORTS_W void patchNaNs(InputOutputArray a, double val = 0);
 /** @brief Generates a mask of finite float values, i.e. not NaNs nor Infs.
 
 An element is set to 255 (all 1-bits) if all channels are finite.
-@param src Input matrix, should contain CV_16F, CV_16BF, CV_32F or CV_64F elements of 1 to 4 channels
+@param src Input matrix, should contain CV_16F, CV_16BF, CV_32F, CV_64F, CV_8F_E4M3FN or CV_8F_E4M3FNUZ elements of 1 to 4 channels
 @param mask Output matrix of the same size as input of type CV_8UC1
 */
 CV_EXPORTS_W void finiteMask(InputArray src, OutputArray mask);
