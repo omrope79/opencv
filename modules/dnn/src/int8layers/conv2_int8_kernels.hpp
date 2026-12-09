@@ -27,6 +27,12 @@ void convInt8Block(const void* inp_, const void* residual_,
                    const int8_t* activLUT,
                    bool inputIsU8, bool int32Out);
 
+// Non-depthwise int8 conv on the SME unit, with the arguments of convInt8Block. Returns false when it
+// does not apply, and then convInt8Block must run. smeWeights caches the weights packed for it.
+bool convInt8SME(const void* inp, const void* residual, void* out, const ConvState& cs,
+                 const void* weightsVNNI, Mat& smeWeights, const int* bias, const float* multiplier,
+                 int inp_zp, int out_zp, const int8_t* activLUT, bool inputIsU8, bool int32Out);
+
 // Depthwise 3x3 / 5x5 int8 conv on dot products, with the arguments of convInt8Block. Returns false
 // when it does not apply. dwWeights caches the weights packed for it.
 bool convInt8DepthwiseDot(const void* inp, const void* residual, void* out, const ConvState& cs,

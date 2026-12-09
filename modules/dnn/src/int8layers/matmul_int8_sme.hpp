@@ -12,8 +12,8 @@
 
 namespace cv { namespace dnn { namespace sme_int8 {
 
-// int32 lanes in a streaming vector; the kernel needs 16 to match the packed B panels
-int vectorLength();
+// SME is present and a streaming vector holds 16 int32 lanes, the width of the packed B panels
+bool available();
 
 // Where and how the int32 sums are written: s = c - zp * colsum[n] (+ corr[n] * rowterm[r]),
 // then Y = float(s) * scale[n] + bias[n] when scale is set, else Y = s.
@@ -36,6 +36,26 @@ struct Output
 // A is packed as [mrows / 32][K4][32][4], B as the dnn int8 panels [panel][K4][16][4], panelSize bytes apart.
 void gemm(int r0, int mrows, int p0, int npanels, int K4, const uint8_t* A, bool aIsU8, const int8_t* B,
           size_t panelSize, const Output& out);
+
+// Int8 conv output in the block layout: s = sum + bias[n], Y[r, n] at rowOfs[r] + colOfs[n / 8] + n % 8.
+// int32 output stores s. int8 output stores round(s * scale[n] + zp (+ R[r, n] - zp)), saturated, then lut.
+struct ConvOutput
+{
+    void* Y;
+    const void* R;
+    const size_t* rowOfs;
+    const size_t* colOfs;
+    const int* bias;
+    const float* scale;
+    int zp;
+    const int8_t* lut;
+    bool u8, int32;
+    int M, N;
+};
+
+// Same blocking and packing as gemm(); A is s8 here.
+void conv(int r0, int mrows, int npanels, int K4, const int8_t* A, const int8_t* B,
+          size_t panelSize, const ConvOutput& out);
 
 }}} // cv::dnn::sme_int8
 
