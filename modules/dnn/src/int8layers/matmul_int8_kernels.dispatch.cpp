@@ -37,8 +37,7 @@ void matMulInt8PackB(const uchar* B, int nb, int K, int N, int delta, int8_t* pa
 // OPENCV_DNN_MATMUL_INT8_SME=0 turns it off.
 static bool smeInt8Enabled()
 {
-    static const bool enabled = checkHardwareSupport(CPU_SME) && matMulInt8PackLayout() == 0 &&
-                                sme_int8::vectorLength() == MATMUL_INT8_NR &&
+    static const bool enabled = sme_int8::available() && matMulInt8PackLayout() == 0 &&
                                 utils::getConfigurationParameterBool("OPENCV_DNN_MATMUL_INT8_SME", true);
     return enabled;
 }

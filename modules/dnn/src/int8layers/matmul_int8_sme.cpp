@@ -10,6 +10,7 @@
 #include "matmul_int8_sme.hpp"
 
 #if defined(CV_DNN_HAVE_SME_INT8)
+#include <opencv2/core/utility.hpp>
 #include <arm_sme.h>
 
 namespace cv { namespace dnn { namespace sme_int8 {
@@ -19,9 +20,10 @@ __arm_locally_streaming static int vectorLengthImpl()
     return (int)svcntw();
 }
 
-int vectorLength()
+bool available()
 {
-    return vectorLengthImpl();
+    static const bool ok = checkHardwareSupport(CPU_SME) && vectorLengthImpl() == 16;
+    return ok;
 }
 
 #define CV_SME_READ(i) svint32_t s##i = svread_hor_za32_s32_m(svundef_s32(), pt, T, r + i);
@@ -82,6 +84,114 @@ static inline void storeTile(const Output& o, int row0, int p) __arm_streaming _
     }
 }
 
+
+#define CV_SC_READ(i) svint32_t s##i = svread_hor_za32_s32_m(svundef_s32(), pt, T, r + i);
+#define CV_SC_BIAS(i) s##i = svadd_s32_x(pt, s##i, bias);
+#define CV_SC_ST32(i) svst1_s32(plo, (int*)o.Y + ro[r + i] + c0, s##i); \
+                      svst1_s32(phi, (int*)o.Y + (ro[r + i] + c1), s##i);
+#define CV_SC_CVT(i) svfloat32_t f##i = svcvt_f32_s32_x(pt, s##i);
+#define CV_SC_FMA(i) f##i = svmla_f32_x(pt, zf, f##i, sc);
+#define CV_SC_RLD(i) svint32_t q##i = U8 \
+    ? svorr_s32_x(pt, svld1ub_s32(plo, rb + ro[r + i] + c0), svld1ub_s32(phi, rb + (ro[r + i] + c1))) \
+    : svorr_s32_x(pt, svld1sb_s32(plo, (const int8_t*)rb + ro[r + i] + c0), \
+                      svld1sb_s32(phi, (const int8_t*)rb + (ro[r + i] + c1)));
+#define CV_SC_RADD(i) f##i = svadd_f32_x(pt, f##i, svsub_f32_x(pt, svcvt_f32_s32_x(pt, q##i), zf));
+#define CV_SC_RND(i) s##i = svcvt_s32_f32_x(pt, svrintn_f32_x(pt, f##i));
+#define CV_SC_CLAMP(i) s##i = svmin_n_s32_x(pt, svmax_n_s32_x(pt, s##i, lo), hi);
+// the table index is the low byte of each lane, and only that byte is stored; out of range gives 0
+#define CV_SC_LUT(i) { const svuint8_t x = svreinterpret_u8_s32(U8 ? s##i : svadd_n_s32_x(pt, s##i, 128)); \
+    s##i = svreinterpret_s32_u8(svorr_u8_x(pb, svtbl2_u8(tlo, x), svtbl2_u8(thi, svsub_n_u8_x(pb, x, 128)))); }
+#define CV_SC_ST8(i) svst1b_s32(plo, (int8_t*)o.Y + ro[r + i] + c0, s##i); \
+                     svst1b_s32(phi, (int8_t*)o.Y + (ro[r + i] + c1), s##i);
+
+// Conv store of tile T: the 16 channels of panel p go to two 8-channel blocks, so each row is
+// written with two predicated stores. Same float steps as the NEON kernel: fma, round to even.
+template<int T, bool INT32, bool U8>
+static inline void storeConv(const ConvOutput& o, int row0, int p) __arm_streaming __arm_in("za")
+{
+    const int n = p * 16, nrows = o.M - row0 < 16 ? o.M - row0 : 16;
+    const svbool_t pt = svptrue_b32(), pv = svwhilelt_b32(0, o.N - n), p8 = svwhilelt_b32(0, 8);
+    const svbool_t plo = svand_b_z(pt, pv, p8), phi = svbic_b_z(pt, pv, p8);
+    const svint32_t bias = svld1_s32(pv, o.bias + n);
+    const svfloat32_t sc = INT32 ? svdup_n_f32(0.f) : svld1_f32(pv, o.scale + n);
+    const svfloat32_t zf = svdup_n_f32((float)o.zp);
+    const int lo = U8 ? 0 : -128, hi = U8 ? 255 : 127;
+    const uint8_t* rb = (const uint8_t*)o.R;
+    const size_t* ro = o.rowOfs + row0;
+    const svbool_t pb = svptrue_b8();
+    const uint8_t* lut = (const uint8_t*)o.lut;
+    const svuint8x2_t tlo = lut ? svcreate2_u8(svld1_u8(pb, lut), svld1_u8(pb, lut + 64)) : svundef2_u8();
+    const svuint8x2_t thi = lut ? svcreate2_u8(svld1_u8(pb, lut + 128), svld1_u8(pb, lut + 192)) : svundef2_u8();
+    // the high half starts at lane 8, so its base is moved back by 8
+    const size_t c0 = o.colOfs[2 * p], c1 = o.colOfs[2 * p + 1] - 8;
+    int r = 0;
+    for (; r + 8 <= nrows; r += 8)
+    {
+        CV_SME_ROWS8(CV_SC_READ)
+        CV_SME_ROWS8(CV_SC_BIAS)
+        if constexpr (INT32)
+        {
+            CV_SME_ROWS8(CV_SC_ST32)
+        }
+        else
+        {
+            CV_SME_ROWS8(CV_SC_CVT)
+            CV_SME_ROWS8(CV_SC_FMA)
+            if (rb)
+            {
+                CV_SME_ROWS8(CV_SC_RLD)
+                CV_SME_ROWS8(CV_SC_RADD)
+            }
+            CV_SME_ROWS8(CV_SC_RND)
+            CV_SME_ROWS8(CV_SC_CLAMP)
+            if (o.lut) { CV_SME_ROWS8(CV_SC_LUT) }
+            CV_SME_ROWS8(CV_SC_ST8)
+        }
+    }
+    for (; r < nrows; r++)
+    {
+        CV_SC_READ(0)
+        CV_SC_BIAS(0)
+        if constexpr (INT32)
+        {
+            CV_SC_ST32(0)
+        }
+        else
+        {
+            CV_SC_CVT(0) CV_SC_FMA(0)
+            if (rb) { CV_SC_RLD(0) CV_SC_RADD(0) }
+            CV_SC_RND(0) CV_SC_CLAMP(0)
+            if (o.lut) { CV_SC_LUT(0) }
+            CV_SC_ST8(0)
+        }
+    }
+}
+
+#undef CV_SC_READ
+#undef CV_SC_BIAS
+#undef CV_SC_ST32
+#undef CV_SC_CVT
+#undef CV_SC_FMA
+#undef CV_SC_RLD
+#undef CV_SC_RADD
+#undef CV_SC_RND
+#undef CV_SC_CLAMP
+#undef CV_SC_LUT
+#undef CV_SC_ST8
+
+// MODE 0/1: MatMul int32/float output; 2: conv int32; 3/4: conv int8 with s8/u8 output.
+template<int T, int MODE>
+static inline void store(const Output& o, int row0, int p) __arm_streaming __arm_in("za")
+{
+    storeTile<T, MODE == 1>(o, row0, p);
+}
+
+template<int T, int MODE>
+static inline void store(const ConvOutput& o, int row0, int p) __arm_streaming __arm_in("za")
+{
+    storeConv<T, MODE == 2, MODE == 4>(o, row0, p);
+}
+
 #undef CV_SME_READ
 #undef CV_SME_ZP
 #undef CV_SME_CORR
@@ -93,10 +203,10 @@ static inline void storeTile(const Output& o, int row0, int p) __arm_streaming _
 #undef CV_SME_ROWS8
 
 // One 32 x 32 block per step: 2 A vectors (32 rows) times 2 B panels (32 columns), all four ZA tiles.
-template<bool AU8, bool FLOAT>
+template<bool AU8, int MODE, class Out>
 __arm_new("za") __arm_locally_streaming
 static void kernel(int r0, int mrows, int p0, int npanels, int K4, const uint8_t* A, const int8_t* B,
-                   size_t panelSize, const Output& o)
+                   size_t panelSize, const Out& o)
 {
     const svbool_t p8 = svptrue_b8();
     for (int jp = 0; jp < npanels; jp += 2)
@@ -129,14 +239,14 @@ static void kernel(int r0, int mrows, int p0, int npanels, int K4, const uint8_t
                 }
             }
             const int row = r0 + i, p = p0 + jp;
-            storeTile<0, FLOAT>(o, row, p);
+            store<0, MODE>(o, row, p);
             if (row + 16 < o.M)
-                storeTile<2, FLOAT>(o, row + 16, p);
+                store<2, MODE>(o, row + 16, p);
             if (two)
             {
-                storeTile<1, FLOAT>(o, row, p + 1);
+                store<1, MODE>(o, row, p + 1);
                 if (row + 16 < o.M)
-                    storeTile<3, FLOAT>(o, row + 16, p + 1);
+                    store<3, MODE>(o, row + 16, p + 1);
             }
         }
     }
@@ -146,11 +256,23 @@ void gemm(int r0, int mrows, int p0, int npanels, int K4, const uint8_t* A, bool
           size_t panelSize, const Output& out)
 {
     if (aIsU8)
-        out.scale ? kernel<true, true>(r0, mrows, p0, npanels, K4, A, B, panelSize, out)
-                  : kernel<true, false>(r0, mrows, p0, npanels, K4, A, B, panelSize, out);
+        out.scale ? kernel<true, 1>(r0, mrows, p0, npanels, K4, A, B, panelSize, out)
+                  : kernel<true, 0>(r0, mrows, p0, npanels, K4, A, B, panelSize, out);
     else
-        out.scale ? kernel<false, true>(r0, mrows, p0, npanels, K4, A, B, panelSize, out)
-                  : kernel<false, false>(r0, mrows, p0, npanels, K4, A, B, panelSize, out);
+        out.scale ? kernel<false, 1>(r0, mrows, p0, npanels, K4, A, B, panelSize, out)
+                  : kernel<false, 0>(r0, mrows, p0, npanels, K4, A, B, panelSize, out);
+}
+
+void conv(int r0, int mrows, int npanels, int K4, const int8_t* A, const int8_t* B,
+          size_t panelSize, const ConvOutput& out)
+{
+    const uint8_t* a = (const uint8_t*)A;
+    if (out.int32)
+        kernel<false, 2>(r0, mrows, 0, npanels, K4, a, B, panelSize, out);
+    else if (out.u8)
+        kernel<false, 4>(r0, mrows, 0, npanels, K4, a, B, panelSize, out);
+    else
+        kernel<false, 3>(r0, mrows, 0, npanels, K4, a, B, panelSize, out);
 }
 
 }}} // cv::dnn::sme_int8

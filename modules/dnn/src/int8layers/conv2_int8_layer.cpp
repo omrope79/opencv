@@ -277,6 +277,7 @@ class Conv2Int8LayerImpl CV_FINAL : public Conv2Int8Layer
 public:
     Mat weights;       // repacked int8 weights in block format
     Mat weightsVNNI;   // VNNI-transposed weights (pre-computed)
+    Mat weightsSME, winWeightsSME; // the same packed for the SME kernel, made on first use
     Mat weightsDW;                 // depthwise weights packed for convInt8DepthwiseDot, made on first use
     Mat biasInt32;
     Mat biasVNNI;
@@ -651,6 +652,7 @@ public:
             return;
         }
         wshift.release();
+        weightsSME.release();
         weightsDW.release();
         Mat w8;
         shifted.reshape(1, wshape0).convertTo(w8, CV_8S);
@@ -736,7 +738,9 @@ public:
                 bV[k] = -zpVNNI * ws[k];
                 bB[k] = -zpBase * ws[k];
             }
-            if (!convInt8DepthwiseDot(inp.data, nullptr, out.data, cs, weights.data, weightsDW, bB, bV,
+            if (!convInt8SME(inp.data, nullptr, out.data, cs, weightsVNNI.data, weightsSME, bB,
+                             unitMultiplier.ptr<float>(), zp, 0, nullptr, isU8, true) &&
+                !convInt8DepthwiseDot(inp.data, nullptr, out.data, cs, weights.data, weightsDW, bB, bV,
                                       unitMultiplier.ptr<float>(), zp, 0, nullptr, isU8, true))
                 convInt8Block(inp.data, nullptr, out.data, cs, weights.data, weightsVNNI.data,
                               bB, bV, unitMultiplier.ptr<float>(), zp, 0, nullptr, isU8, true);
@@ -749,6 +753,7 @@ public:
         if (dynamicWeights) {
             weights.release();
             weightsVNNI.release();
+            weightsSME.release();
             weightsDW.release();
             wshift.release();
         }
@@ -874,7 +879,11 @@ public:
             ? biasBaselineU8.ptr<int>()
             : biasInt32.ptr<int>();
 
-        if (!convInt8DepthwiseDot(inp->data, resptr, out.data, cs, wts.data, weightsDW, baselineBias,
+        if (!convInt8SME(inp->data, resptr, out.data, useWindows ? winCs : cs,
+                         wtsVNNI.empty() ? nullptr : wtsVNNI.data,
+                         useWindows ? winWeightsSME : weightsSME, baselineBias,
+                         outMultiplier.ptr<float>(), input_zp, output_zp, lutptr, inputIsU8, false) &&
+            !convInt8DepthwiseDot(inp->data, resptr, out.data, cs, wts.data, weightsDW, baselineBias,
                                   effectiveBiasVNNI, outMultiplier.ptr<float>(), input_zp, output_zp,
                                   lutptr, inputIsU8, false))
             convInt8Block(inp->data, resptr, out.data, useWindows ? winCs : cs,
