@@ -1541,9 +1541,9 @@ TEST(Layer_Attention, flash_across_kv_blocks)
 }
 
 // The additive mask is applied per score tile; shapes broadcast right-aligned to [B, NH, S, S].
-TEST(Layer_Attention, flash_with_mask)
+static void testFlashWithMask(const int S)
 {
-    const int B = 2, S = 600, C = 32, NH = 2, d = C / NH;
+    const int B = 2, C = 32, NH = 2, d = C / NH;
     std::vector<int> qkv_hidden_sizes = { C, C, C };
     Mat W(C, 3 * C, CV_32F), bias(std::vector<int>{3 * C}, CV_32F), x(std::vector<int>{B, S, C}, CV_32F);
     randu(W, -0.3f, 0.3f); randu(bias, -0.3f, 0.3f); randu(x, -1.f, 1.f);
@@ -1604,6 +1604,10 @@ TEST(Layer_Attention, flash_with_mask)
         normAssert(ref.reshape(1, std::vector<int>{B, S, C}), out[0]);
     }
 }
+
+// 600 tokens give three key blocks; 197 run the single-block path.
+TEST(Layer_Attention, flash_with_mask) { testFlashWithMask(600); }
+TEST(Layer_Attention, flash_with_mask_one_block) { testFlashWithMask(197); }
 
 // Plain attention in double: Y[b, i, h*Dv + :] = softmax(Q K^T / scale) V, with K given transposed.
 static Mat referenceSDPA(const Mat& Q, const Mat& KT, const Mat& V, double scale)
@@ -1681,6 +1685,8 @@ TEST_P(Test_SDPA_Accuracy, Accuracy)
 INSTANTIATE_TEST_CASE_P(/**/, Test_SDPA_Accuracy, testing::Values(
     make_tuple(1, 2, 7, 5, 16, 16, 1.f),
     make_tuple(2, 3, 50, 50, 64, 64, 1.f),
+    make_tuple(1, 3, 197, 197, 64, 64, 1.f),
+    make_tuple(1, 2, 300, 200, 48, 40, 4.f),
     make_tuple(1, 2, 300, 600, 48, 40, 1.f),
     make_tuple(2, 2, 257, 513, 32, 24, 1.f),
     make_tuple(1, 2, 64, 700, 64, 32, 6.f)));

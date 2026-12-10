@@ -62,6 +62,8 @@ static void flash_attn_add_mask(float* S, int rows, int n, const float* mask, co
 }
 
 #if CV_NEON && CV_NEON_AARCH64
+static constexpr int64_t FLASH_ATTN_SME_MACS = 1 << 18;  // products from this size run on SME (core engine)
+
 // dst = max(dst, src) for n values.
 static void maxInto(float* dst, const float* src, int n)
 {
@@ -144,6 +146,94 @@ static void addMaskTile(float* St, const float* mbh, const size_t* steps, int q0
     }
 }
 
+// p = softmax(p) for n values.
+static void softmaxRow(float* p, int n)
+{
+    float mx = -FLT_MAX;
+    int j = 0;
+#if (CV_SIMD || CV_SIMD_SCALABLE)
+    const int nl = VTraits<v_float32>::vlanes();
+    v_float32 vmx = vx_setall_f32(-FLT_MAX);
+    for (; j <= n - nl; j += nl)
+        vmx = v_max(vmx, vx_load(p + j));
+    mx = v_reduce_max(vmx);
+#endif
+    for (; j < n; j++)
+        mx = std::max(mx, p[j]);
+    float sum = 0.f;
+    j = 0;
+#if (CV_SIMD || CV_SIMD_SCALABLE)
+    const v_float32 vm = vx_setall_f32(mx);
+    v_float32 vs = vx_setzero_f32();
+    for (; j <= n - nl; j += nl)
+    {
+        const v_float32 e = v_exp(v_sub(vx_load(p + j), vm));
+        vx_store(p + j, e);
+        vs = v_add(vs, e);
+    }
+    sum = v_reduce_sum(vs);
+#endif
+    for (; j < n; j++)
+    {
+        p[j] = std::exp(p[j] - mx);
+        sum += p[j];
+    }
+    scaleRow(p, p, n, 1.f / sum);
+}
+
+// All keys in one block: K^T and V are packed once per head and shared by its query blocks,
+// and each block takes a plain softmax. False (nothing done) when the packed heads would be too big.
+static bool flashAttentionShortKV(const float* Q, const float* K, const float* V, float* out,
+                                  int B, int H, int Sq, int Skv, int D, int Dv, float scale, bool kTransposed,
+                                  const float* mask, const size_t* mask_steps, const FlashAttentionLayout& L, int QB)
+{
+    const int kFlags = kTransposed ? 0 : CV_HAL_GEMM_2_T;
+    const size_t kPack = alignSize(hal::gemm32fPackBSize(Skv, D, kFlags), 64);
+    const size_t vPack = alignSize(hal::gemm32fPackBSize(Dv, Skv, 0), 64);
+    const size_t heads = (size_t)B * H, perHead = kPack + vPack;
+    if (heads * perHead > ((size_t)64 << 20))
+        return false;
+    AutoBuffer<uchar> packed(heads * perHead);
+    uchar* pk = packed.data();
+    const size_t fsz = sizeof(float);
+    parallel_for_(Range(0, (int)heads * 2), [&](const Range& r) {
+        for (int t = r.start; t < r.end; t++)
+        {
+            const int bh = t / 2, b = bh / H, h = bh % H;
+            uchar* dst = pk + bh * perHead;
+            if (t % 2 == 0)
+                hal::gemm32fPackB(K + b * L.kB + h * L.kH, (kTransposed ? Skv : L.kS) * fsz, Skv, D,
+                                  kFlags | CV_HAL_GEMM_SINGLE_THREAD, dst);
+            else
+                hal::gemm32fPackB(V + b * L.vB + h * L.vH, L.vS * fsz, Dv, Skv,
+                                  CV_HAL_GEMM_SINGLE_THREAD, dst + kPack);
+        }
+    }, (double)heads * 2);
+
+    const int qBlocks = (Sq + QB - 1) / QB, tasks = B * H * qBlocks;
+    parallel_for_(Range(0, tasks), [&](const Range& r) {
+        AutoBuffer<float> sbuf((size_t)QB * Skv);
+        float* S = sbuf.data();
+        for (int t = r.start; t < r.end; t++)
+        {
+            const int bh = t / qBlocks, q0 = t % qBlocks * QB, qn = std::min(QB, Sq - q0);
+            const int b = bh / H, h = bh % H;
+            const uchar* kp = pk + bh * perHead;
+            // S = scale * Q_blk * K^T (qn x Skv), [+ mask], softmax per row
+            hal::gemm32fPacked(Q + b * L.qB + h * L.qH + (size_t)q0 * L.qS, L.qS * fsz, kp, S, Skv * fsz,
+                               qn, Skv, D, scale, 0.f, CV_HAL_GEMM_SINGLE_THREAD);
+            if (mask)
+                flash_attn_add_mask(S, qn, Skv, mask + b * mask_steps[0] + h * mask_steps[1], mask_steps, q0, 0);
+            for (int i = 0; i < qn; i++)
+                softmaxRow(S + (size_t)i * Skv, Skv);
+            // out[b, q0 + i, h, :] = S * V
+            hal::gemm32fPacked(S, Skv * fsz, kp + kPack, out + (((size_t)b * Sq + q0) * H + h) * Dv, (size_t)H * Dv * fsz,
+                               qn, Dv, Skv, 1.f, 0.f, CV_HAL_GEMM_SINGLE_THREAD);
+        }
+    }, tasks);
+    return true;
+}
+
 // S^T = K * Q^T on the core GEMM engine, with the Q block packed once for all K/V blocks.
 // Takes an optional additive mask and strided Q/K/V heads (layout).
 static void flashAttentionEngine(const float* Q, const float* K, const float* V, float* out,
@@ -161,6 +251,18 @@ static void flashAttentionEngine(const float* Q, const float* K, const float* V,
     int QB = std::min(Sq, 256);
     while (QB > FLASH_ATTN_MIN_Q_BLOCK && (int64_t)B * H * ((Sq + QB - 1) / QB) < 4 * (int64_t)nthreads)
         QB /= 2;
+    if (Skv <= FLASH_ATTN_KV_BLOCK)
+    {
+        // Parallel single-thread SME calls queue on the shared SME unit: split a block only while
+        // its products stay below the engine's SME size, where they run on NEON cores.
+        static const bool sme = hal::gemm32fUsesSME();
+        int qb = std::min(Sq, (int)FLASH_ATTN_KV_BLOCK);
+        while (qb > FLASH_ATTN_MIN_Q_BLOCK && (int64_t)B * H * ((Sq + qb - 1) / qb) < 4 * (int64_t)nthreads &&
+               !(sme && (int64_t)qb * Skv * D >= FLASH_ATTN_SME_MACS))
+            qb /= 2;
+        if (flashAttentionShortKV(Q, K, V, out, B, H, Sq, Skv, D, Dv, scale, kTransposed, mask, mask_steps, L, qb))
+            return;
+    }
     const int KB = std::min(Skv, 256);
     const int qBlocks = (Sq + QB - 1) / QB, tasks = B * H * qBlocks;
     const size_t fsz = sizeof(float);
