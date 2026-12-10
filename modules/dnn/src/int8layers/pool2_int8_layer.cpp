@@ -12,21 +12,30 @@
 namespace cv {
 namespace dnn {
 
+// output bytes per channel block, to size the parallel stripes
+static inline double planeBytes(const ConvState& cs)
+{
+    return (double)cs.outshape.total() / (cs.outshape[0] * cs.outshape[1]);
+}
+
 template <typename T>
 static void maxPoolImpl(const void* inp_, void* out_, const ConvState& cs)
 {
     constexpr int MAX_POOL_DIMS = ConvState::MAX_CONV_DIMS;
-    int NC1 = cs.inpshape[0] * cs.inpshape[1];
-
+    CV_Assert(cs.nspatialdims <= MAX_POOL_DIMS && MAX_POOL_DIMS == 3);
     CV_Assert(cs.inpshape.layout == DATA_LAYOUT_BLOCK);
     CV_Assert(cs.outshape.layout == DATA_LAYOUT_BLOCK);
     CV_Assert(cs.inpshape.dims == cs.outshape.dims);
 
-    parallel_for_(Range(0, NC1), [&](const Range& r) {
-        CV_Assert(cs.nspatialdims <= MAX_POOL_DIMS && MAX_POOL_DIMS == 3);
+    const int sdims = cs.nspatialdims;
+    const int NC1 = cs.inpshape[0] * cs.inpshape[1];
+    const int nrows = (sdims > 2 ? cs.outshape[sdims - 1] : 1) * (sdims > 1 ? cs.outshape[sdims] : 1);
+#if CV_SIMD128
+    typedef typename std::conditional<std::is_signed<T>::value, v_int8x16, v_uint8x16>::type VecT;
+#endif
 
-        int sdims = cs.nspatialdims;
-        int nc0 = r.start, nc1 = r.end;
+    // a few channel blocks are not enough tasks, so output rows are split too
+    parallel_for_(Range(0, NC1 * nrows), [&](const Range& r) {
         int C0 = cs.inpshape.back();
         int Di = sdims > 2 ? cs.inpshape[sdims - 1] : 1;
         int Hi = sdims > 1 ? cs.inpshape[sdims] : 1;
@@ -45,14 +54,16 @@ static void maxPoolImpl(const void* inp_, void* out_, const ConvState& cs)
         const int* zyxtab = cs.coordtab.data();
         const int* ofstab = cs.ofstab.data();
 
-        const T* inp = (const T*)inp_ + nc0 * iplanesize;
-        T* out = (T*)out_ + nc0 * planesize;
         const T INITVAL = std::numeric_limits<T>::min();
 
-        for (int nc = nc0; nc < nc1; nc++, inp += iplanesize) {
-            for (int z0 = 0; z0 < D; z0++) {
+        for (int row = r.start; row < r.end; row++) {
+            const int nc = row / nrows, zy = row - nc * nrows;
+            const int z0 = zy / H, y0 = zy - z0 * H;
+            const T* inp = (const T*)inp_ + (size_t)nc * iplanesize;
+            T* out = (T*)out_ + (size_t)nc * planesize + (size_t)zy * W * C0;
+            {
                 int zi_ = z0 * SZ - padZ0;
-                for (int y0 = 0; y0 < H; y0++, out += W * C0) {
+                {
                     int x0 = 0;
                     int x1 = z0 >= inner_z0 && z0 < inner_z1 &&
                              y0 >= inner_y0 && y0 < inner_y1 ? inner_x0 : W;
@@ -81,6 +92,19 @@ static void maxPoolImpl(const void* inp_, void* out_, const ConvState& cs)
                         if (x0 == W)
                             break;
                         x1 = inner_x1;
+#if CV_SIMD128
+                        // two output pixels of 8 channels per vector
+                        if (C0 == 8) {
+                            for (; x0 <= x1 - 2; x0 += 2) {
+                                const T* p0 = inp + ((Hi * zi_ + yi_) * Wi + x0 * SX - padX0) * C0;
+                                const T* p1 = p0 + SX * C0;
+                                VecT s = v_load_halves(p0 + ofstab[0], p1 + ofstab[0]);
+                                for (int k = 1; k < ksize; k++)
+                                    s = v_max(s, v_load_halves(p0 + ofstab[k], p1 + ofstab[k]));
+                                v_store(out + x0 * C0, s);
+                            }
+                        }
+#endif
 
                         for (; x0 < x1; x0++) {
                             int xi_ = x0 * SX - padX0;
@@ -99,7 +123,7 @@ static void maxPoolImpl(const void* inp_, void* out_, const ConvState& cs)
                 }
             }
         }
-    });
+    }, (double)NC1 * planeBytes(cs) / (1 << 14));
 }
 
 static void maxPoolInt8(const void* inp_, void* out_, const ConvState& cs, bool isU8)
