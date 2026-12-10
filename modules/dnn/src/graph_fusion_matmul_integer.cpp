@@ -6,6 +6,7 @@
 
 // Folds the ops around a dynamically quantized int8 MatMul into it: the dequantizing
 // Cast/Mul/Add, the DynamicQuantizeLinear that feeds it and the attention head split after it.
+// The same Cast/Mul/Add after a ConvInteger folds into the conv.
 
 #include "precomp.hpp"
 #include "net_impl.hpp"
@@ -123,6 +124,143 @@ struct ModelFusionMatMulIntegerDequant
         graph->setProg(newprog);
     }
 
+    // a float constant that broadcasts along the channel axis of a rank-`rank` tensor, e.g.
+    // [1,K,1,1] or [K,1,1] for rank 4, or with allowScalar one value that keeps the rank
+    bool isChannelConst(Arg a, int K, int rank, bool allowScalar) const
+    {
+        if (a.idx <= 0 || !netimpl->isConstArg(a))
+            return false;
+        const Mat& t = netimpl->argTensor(a);
+        if (t.type() != CV_32F || t.dims > rank)
+            return false;
+        if (allowScalar && t.total() == 1)
+            return true;
+        const int ci = t.dims - rank + 1;   // where the channel axis lands in t
+        return t.total() == (size_t)K && (ci == 0 || ci == 1) && t.size[ci] == K;
+    }
+
+    bool isConvScale(Arg a, int K, int rank, const std::map<int, int>& producer,
+                     const vector<Ptr<LayerInfo>>& prog) const
+    {
+        if (isChannelConst(a, K, rank, true) || isScalarScale(a, producer, prog))
+            return true;
+        auto it = producer.find(a.idx);
+        if (it == producer.end())
+            return false;
+        const Ptr<LayerInfo>& p = prog[it->second];
+        NaryEltwiseLayer* elt = dynamic_cast<NaryEltwiseLayer*>(p.get());
+        if (!elt || elt->op != NaryEltwiseLayer::OPERATION::PROD || p->inputs.size() != 2)
+            return false;
+        bool scalar0 = isScalarScale(p->inputs[0], producer, prog);
+        bool scalar1 = isScalarScale(p->inputs[1], producer, prog);
+        return (scalar0 && (scalar1 || isChannelConst(p->inputs[1], K, rank, true))) ||
+               (scalar1 && isChannelConst(p->inputs[0], K, rank, true));
+    }
+
+    // a Cast2 to float that is the only reader of `a`, or -1
+    int floatCastOf(Arg a, const vector<int>& usecounts, const std::map<int, vector<int>>& consumers,
+                    const vector<Ptr<LayerInfo>>& prog, const vector<bool>& dropped) const
+    {
+        int ci = soleConsumer(a, usecounts, consumers);
+        if (ci < 0 || dropped[ci])
+            return -1;
+        const Ptr<LayerInfo>& cast = prog[ci];
+        if (!dynamic_cast<Cast2Layer*>(cast.get()) || cast->inputs.size() != 1 ||
+            cast->outputs.size() != 1)
+            return -1;
+        vector<MatType> castOut, castInternals;
+        cast->getTypes({CV_32S}, 1, 0, castOut, castInternals);
+        return castOut.size() == 1 && castOut[0] == CV_32F ? ci : -1;
+    }
+
+    // ConvInteger -> Cast(float) -> Mul(scale) [-> Add(bias)]  =>  Conv2Int8(dequant_output)
+    bool fuseConvGraph(Ptr<Graph>& graph)
+    {
+        const vector<Ptr<LayerInfo>>& prog = graph->prog();
+        size_t nops = prog.size();
+        bool modified = false;
+        for (size_t i = 0; i < nops; i++) {
+            vector<Ptr<Graph>>* subgraphs = prog[i] ? prog[i]->subgraphs() : nullptr;
+            if (subgraphs)
+                for (Ptr<Graph>& g : *subgraphs)
+                    if (fuseConvGraph(g)) modified = true;
+        }
+
+        vector<int> usecounts;
+        netimpl->useCounts(usecounts);
+        std::map<int, int> producer;
+        std::map<int, vector<int>> consumers;
+        collectUses(prog, producer, consumers);
+
+        vector<bool> dropped(nops, false);
+        vector<int> emitAt(nops, -1);
+        for (size_t i = 0; i < nops; i++) {
+            const Ptr<LayerInfo>& layer = prog[i];
+            Conv2Int8Layer* conv = dynamic_cast<Conv2Int8Layer*>(layer.get());
+            if (!conv || !conv->int32_output || conv->dequant_output || dropped[i])
+                continue;
+            if (layer->inputs.size() < 2 || layer->inputs.size() > 4 || layer->outputs.size() != 1)
+                continue;
+            Arg w = layer->inputs[1];
+            if (!netimpl->isConstArg(w) || netimpl->argTensor(w).dims < 3)
+                continue;
+            // the output has the rank of the weights
+            const int K = netimpl->argTensor(w).size[0], rank = netimpl->argTensor(w).dims;
+
+            int ci = floatCastOf(layer->outputs[0], usecounts, consumers, prog, dropped);
+            if (ci < 0)
+                continue;
+            Arg castOut = prog[ci]->outputs[0];
+            int mi = soleConsumer(castOut, usecounts, consumers);
+            if (mi < 0 || dropped[mi])
+                continue;
+            const Ptr<LayerInfo>& mul = prog[mi];
+            NaryEltwiseLayer* mulElt = dynamic_cast<NaryEltwiseLayer*>(mul.get());
+            if (!mulElt || mulElt->op != NaryEltwiseLayer::OPERATION::PROD ||
+                mul->inputs.size() != 2 || mul->outputs.size() != 1)
+                continue;
+            Arg scale = mul->inputs[mul->inputs[0].idx == castOut.idx ? 1 : 0];
+            if (!isConvScale(scale, K, rank, producer, prog))
+                continue;
+
+            int last = mi;
+            Arg out = mul->outputs[0], bias;
+            int ai = soleConsumer(out, usecounts, consumers);
+            if (ai >= 0 && !dropped[ai]) {
+                const Ptr<LayerInfo>& add = prog[ai];
+                NaryEltwiseLayer* addElt = dynamic_cast<NaryEltwiseLayer*>(add.get());
+                if (addElt && (addElt->op == NaryEltwiseLayer::OPERATION::ADD ||
+                               addElt->op == NaryEltwiseLayer::OPERATION::SUM) &&
+                    add->inputs.size() == 2 && add->outputs.size() == 1) {
+                    Arg other = add->inputs[add->inputs[0].idx == out.idx ? 1 : 0];
+                    if (isChannelConst(other, K, rank, false)) {
+                        bias = other;
+                        out = add->outputs[0];
+                        last = ai;
+                    }
+                }
+            }
+
+            vector<Arg> inputs = layer->inputs;
+            inputs.resize(4);   // absent zero points stay the empty Arg()
+            inputs.push_back(scale);
+            if (bias.idx > 0)
+                inputs.push_back(bias);
+            layer->inputs = inputs;
+            layer->outputs[0] = out;
+            conv->dequant_output = true;
+
+            // at the last absorbed op, after everything the scale needs
+            dropped[i] = dropped[ci] = dropped[mi] = dropped[last] = true;
+            emitAt[last] = (int)i;
+            modified = true;
+        }
+
+        if (modified)
+            rebuildProg(graph, dropped, emitAt);
+        return modified;
+    }
+
     // MatMulInteger -> Cast(float) -> Mul(scale) [-> Add(bias)]  =>  MatMulInt8(dequant_output)
     bool fuseGraph(Ptr<Graph>& graph)
     {
@@ -168,17 +306,10 @@ struct ModelFusionMatMulIntegerDequant
                 continue;
             const int N = Bt.size[1];
 
-            int ci = soleConsumer(layer->outputs[0], usecounts, consumers);
-            if (ci < 0 || dropped[ci])
+            int ci = floatCastOf(layer->outputs[0], usecounts, consumers, prog, dropped);
+            if (ci < 0)
                 continue;
             const Ptr<LayerInfo>& cast = prog[ci];
-            if (!dynamic_cast<Cast2Layer*>(cast.get()) || cast->inputs.size() != 1 ||
-                cast->outputs.size() != 1)
-                continue;
-            vector<MatType> castOut, castInternals;
-            cast->getTypes({CV_32S}, 1, 0, castOut, castInternals);
-            if (castOut.size() != 1 || castOut[0] != CV_32F)
-                continue;
 
             int mi = soleConsumer(cast->outputs[0], usecounts, consumers);
             if (mi < 0 || dropped[mi])
@@ -231,8 +362,8 @@ struct ModelFusionMatMulIntegerDequant
         return modified;
     }
 
-    // DynamicQuantizeLinear -> MatMulInt8(dequant_output)  =>  MatMulInt8(quantize_input), when
-    // the matmul is the only user of the DQL outputs; a product with a weight scale folds in too
+    // DynamicQuantizeLinear -> MatMulInt8 or Conv2Int8 (dequant_output)  =>  quantize_input, when
+    // the layer is the only user of the DQL outputs; a product with a weight scale folds in too
     bool fuseQuantizeInput(Ptr<Graph>& graph)
     {
         const vector<Ptr<LayerInfo>>& prog = graph->prog();
@@ -255,7 +386,10 @@ struct ModelFusionMatMulIntegerDequant
         for (size_t i = 0; i < nops; i++) {
             const Ptr<LayerInfo>& layer = prog[i];
             MatMulInt8Layer* mm = dynamic_cast<MatMulInt8Layer*>(layer.get());
-            if (!mm || !mm->dequant_output || mm->quantize_input || layer->inputs.size() < 5)
+            Conv2Int8Layer* conv = mm ? nullptr : dynamic_cast<Conv2Int8Layer*>(layer.get());
+            bool* dequant = mm ? &mm->dequant_output : conv ? &conv->dequant_output : nullptr;
+            bool* quantize = mm ? &mm->quantize_input : conv ? &conv->quantize_input : nullptr;
+            if (!dequant || !*dequant || *quantize || layer->inputs.size() < 5)
                 continue;
             auto pit = producer.find(layer->inputs[0].idx);
             if (pit == producer.end() || dropped[pit->second])
@@ -267,12 +401,14 @@ struct ModelFusionMatMulIntegerDequant
                 soleConsumer(dql->outputs[0], usecounts, consumers) != (int)i)
                 continue;
             Arg yScale = dql->outputs[1], yZp = dql->outputs[2];
-            // folded, the layer subtracts the zero point it computes: the matmul must take that one
+            // folded, the layer subtracts the zero point it computes: it must take that one
             if (yZp.idx <= 0 || layer->inputs[2].idx != yZp.idx ||
                 soleConsumer(yZp, usecounts, consumers) != (int)i)
                 continue;
 
-            const int N = netimpl->argTensor(layer->inputs[1]).size[1];
+            // the scale has one value per matmul column or per conv output channel
+            const Mat& w = netimpl->argTensor(layer->inputs[1]);
+            const int N = mm ? w.size[1] : w.size[0];
             Arg scale = layer->inputs[4], wScale;
             int pi = -1;
             if (scale.idx == yScale.idx) {
@@ -291,14 +427,14 @@ struct ModelFusionMatMulIntegerDequant
                     soleConsumer(yScale, usecounts, consumers) != pi)
                     continue;
                 wScale = prod->inputs[prod->inputs[0].idx == yScale.idx ? 1 : 0];
-                if (!isColumnConst(wScale, N, true))
+                if (mm ? !isColumnConst(wScale, N, true) : !isChannelConst(wScale, N, w.dims, true))
                     continue;
             }
 
             layer->inputs[0] = dql->inputs[0];
             layer->inputs[2] = Arg();
             layer->inputs[4] = wScale;
-            mm->quantize_input = true;
+            *quantize = true;
             dropped[di] = true;
             if (pi >= 0)
                 dropped[pi] = true;
@@ -390,6 +526,7 @@ void Net::Impl::fuseMatMulIntegerDequant()
         return;
     ModelFusionMatMulIntegerDequant pass(this);
     pass.fuse();
+    pass.fuseConvGraph(mainGraph);
     pass.fuseQuantizeInput(mainGraph);
     pass.fuseHeadSplit(mainGraph);
 }

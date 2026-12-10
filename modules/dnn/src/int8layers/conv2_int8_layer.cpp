@@ -6,6 +6,8 @@
 
 #include "../precomp.hpp"
 #include "../net_impl.hpp"
+#include "../adjacency_graph.hpp"
+#include "../layers/layers_common.hpp"
 #include "../layers/conv2_common.hpp"
 #include "opencv2/core/hal/intrin.hpp"
 
@@ -37,6 +39,36 @@ static void quantizeRowInt8(const float* src, uint8_t* dst, int len, float inv_s
         int q = cvRound(src[j] * inv_sc) + zp;
         dst[j] = is_u8 ? saturate_cast<uchar>(q) : (uint8_t)saturate_cast<schar>(q);
     }
+}
+
+// 8 rows of len bytes, rowstep apart, to len pixels of 8 interleaved channels
+static void interleave8(const uint8_t* rows, int rowstep, uint8_t* dst, int len)
+{
+    int j = 0;
+#if CV_SIMD128
+    for (; j <= len - 16; j += 16) {
+        v_uint8x16 a0, a1, b0, b1, c0, c1, d0, d1;
+        v_zip(v_load(rows + j), v_load(rows + rowstep + j), a0, a1);
+        v_zip(v_load(rows + 2 * rowstep + j), v_load(rows + 3 * rowstep + j), b0, b1);
+        v_zip(v_load(rows + 4 * rowstep + j), v_load(rows + 5 * rowstep + j), c0, c1);
+        v_zip(v_load(rows + 6 * rowstep + j), v_load(rows + 7 * rowstep + j), d0, d1);
+        v_uint16x8 e[4], f[4];
+        v_zip(v_reinterpret_as_u16(a0), v_reinterpret_as_u16(b0), e[0], e[1]);
+        v_zip(v_reinterpret_as_u16(a1), v_reinterpret_as_u16(b1), e[2], e[3]);
+        v_zip(v_reinterpret_as_u16(c0), v_reinterpret_as_u16(d0), f[0], f[1]);
+        v_zip(v_reinterpret_as_u16(c1), v_reinterpret_as_u16(d1), f[2], f[3]);
+        uint8_t* d = dst + (size_t)j * 8;
+        for (int k = 0; k < 4; k++) {
+            v_uint32x4 g0, g1;
+            v_zip(v_reinterpret_as_u32(e[k]), v_reinterpret_as_u32(f[k]), g0, g1);
+            v_store(d + 32 * k, v_reinterpret_as_u8(g0));
+            v_store(d + 32 * k + 16, v_reinterpret_as_u8(g1));
+        }
+    }
+#endif
+    for (; j < len; j++)
+        for (int c = 0; c < 8; c++)
+            dst[(size_t)j * 8 + c] = rows[c * rowstep + j];
 }
 
 static inline void copyBytes(uint8_t* dst, const uint8_t* src, int n)
@@ -272,6 +304,54 @@ static void convIntegerScalar(const Mat& inp, const Mat& wshift, int x_zp,
     });
 }
 
+// int32 block sums -> float NCHW act(acc * scale[k] + bias[k])
+static void dequantizeBlock(const Mat& acc, const float* scale, const float* bias,
+                            ActivationFunc activ, const float* activParams, Mat& out)
+{
+    const MatShape bs = acc.shape();
+    const int N = bs[0], K1 = bs[1], K0 = bs.back(), W = bs[bs.dims - 2];
+    const int K = out.size[1];
+    const int plane = (int)(acc.total() / ((size_t)N * K1 * K0)), rows = plane / W;
+    const int32_t* src = acc.ptr<int32_t>();
+    float* dst = out.ptr<float>();
+    parallel_for_(Range(0, N * K1 * rows), [&](const Range& r) {
+        for (int t = r.start; t < r.end; t++) {
+            const int y = t % rows, nk = t / rows, k1 = nk % K1, n = nk / K1;
+            const int kn = std::min(K0, K - k1 * K0);
+            const int32_t* s = src + ((size_t)nk * plane + (size_t)y * W) * K0;
+            float* d = dst + ((size_t)n * K + k1 * K0) * plane + (size_t)y * W;
+            const float* sc = scale + k1 * K0;
+            const float* b = bias + k1 * K0;
+            int x = 0;
+#if CV_SIMD128
+            if (K0 == 8 && kn == 8) {
+                v_float32x4 vs[8], vb[8];
+                for (int c = 0; c < 8; c++) {
+                    vs[c] = v_setall_f32(sc[c]);
+                    vb[c] = v_setall_f32(b[c]);
+                }
+                for (; x <= W - 4; x += 4) {
+                    const int32_t* p = s + x * 8;
+                    v_int32x4 c[8];
+                    v_transpose4x4(v_load(p), v_load(p + 8), v_load(p + 16), v_load(p + 24),
+                                   c[0], c[1], c[2], c[3]);
+                    v_transpose4x4(v_load(p + 4), v_load(p + 12), v_load(p + 20), v_load(p + 28),
+                                   c[4], c[5], c[6], c[7]);
+                    for (int k = 0; k < 8; k++)
+                        v_store(d + (size_t)k * plane + x, v_fma(v_cvt_f32(c[k]), vs[k], vb[k]));
+                }
+            }
+#endif
+            for (; x < W; x++)
+                for (int k = 0; k < kn; k++)
+                    d[(size_t)k * plane + x] = (float)s[x * K0 + k] * sc[k] + b[k];
+            if (activ)
+                for (int k = 0; k < kn; k++)
+                    activ(d + (size_t)k * plane, d + (size_t)k * plane, W, activParams);
+        }
+    }, (double)out.total() / (1 << 14));
+}
+
 class Conv2Int8LayerImpl CV_FINAL : public Conv2Int8Layer
 {
 public:
@@ -307,8 +387,26 @@ public:
     Mat biasDynVNNI, biasDynBase, unitMultiplier;
     MatShape prevWshape;
 
+    Mat sums;                  // dequant_output mode: the int32 sums before the epilogue
+    Mat epilogue;              // dequant_output mode: per-channel scale and bias
+    ActivationFunc dequantActiv = nullptr;
+    std::vector<float> dequantActivParams;
+
+    static bool absorbOp(Layer* self, const Ptr<AdjacencyGraph>& expr)
+    {
+        Conv2Int8LayerImpl* l = static_cast<Conv2Int8LayerImpl*>(self);
+        // only a lone activation with a kernel, applied after the dequant epilogue
+        if (!l->dequant_output || l->dequantActiv || !expr || !expr->kernel.fn ||
+            !expr->tensorArgs.empty())
+            return false;
+        l->dequantActiv = expr->kernel.fn;
+        l->dequantActivParams.assign(expr->kernel.params, expr->kernel.params + expr->kernel.nparams);
+        return true;
+    }
+
     Conv2Int8LayerImpl(const LayerParams& params)
     {
+        registerFusionOpsOnce<Conv2Int8LayerImpl>({ nullptr, &Conv2Int8LayerImpl::absorbOp, false });
         setParamsFrom(params);
         auto_pad = getAutoPadding(params);
         ceil_mode = params.get<bool>("ceil_mode", false);
@@ -337,6 +435,7 @@ public:
 
     Conv2Int8LayerImpl(const Conv2Int8Params& p)
     {
+        registerFusionOpsOnce<Conv2Int8LayerImpl>({ nullptr, &Conv2Int8LayerImpl::absorbOp, false });
         name = p.name;
         type = "Conv2Int8";
         strides = p.strides;
@@ -370,11 +469,14 @@ public:
         int outtype;
         if (int32_output) {
             CV_CheckGE(inputs.size(), (size_t)2, "DNN/ConvInteger: x and w are required");
-            CV_CheckType(inputs[0], inputs[0] == CV_8U || inputs[0] == CV_8S,
-                         "DNN/ConvInteger: x must be uint8 or int8");
+            if (quantize_input)
+                CV_CheckType(inputs[0], inputs[0] == CV_32F, "DNN/ConvInteger: x must be float");
+            else
+                CV_CheckType(inputs[0], inputs[0] == CV_8U || inputs[0] == CV_8S,
+                             "DNN/ConvInteger: x must be uint8 or int8");
             CV_CheckType(inputs[1], inputs[1] == CV_8U || inputs[1] == CV_8S,
                          "DNN/ConvInteger: w must be uint8 or int8");
-            outtype = CV_32S;
+            outtype = dequant_output ? CV_32F : CV_32S;
         } else if (float_input)
             outtype = inputIsU8 ? CV_8UC1 : CV_8SC1;
         else
@@ -393,7 +495,7 @@ public:
 
         std::vector<int> emptyKernelShape;
         MatShape inpshape = inpshapes[0];
-        if (float_input && inpshape.layout != DATA_LAYOUT_BLOCK) {
+        if ((float_input || quantize_input) && inpshape.layout != DATA_LAYOUT_BLOCK) {
             if (inpshape.layout == DATA_LAYOUT_UNKNOWN)
                 inpshape.layout = DATA_LAYOUT_NCHW;
             int C0 = getNetImpl(this)->defaultC0;
@@ -404,6 +506,8 @@ public:
         outshapes.assign(1, convInferShape(inpshape, wshape, emptyKernelShape,
                                            ngroups, strides, dilations,
                                            pads, auto_pad, ceil_mode));
+        if (dequant_output)
+            outshapes[0] = outshapes[0].toLayout(DATA_LAYOUT_NCHW);
         tempshapes.clear();
         return true;
     }
@@ -416,10 +520,10 @@ public:
         size_t ninputs = actualInputs.size();
         CV_Assert(ninputs >= 1u && requiredOutputs == 1u);
         desiredInputs = actualInputs;
-        desiredInputs[0] = float_input ? DATA_LAYOUT_NCHW : DATA_LAYOUT_BLOCK;
+        desiredInputs[0] = float_input || quantize_input ? DATA_LAYOUT_NCHW : DATA_LAYOUT_BLOCK;
         for (size_t i = 1; i < ninputs; i++)
             desiredInputs[i] = DATA_LAYOUT_UNKNOWN;
-        outputs.assign(requiredOutputs, DATA_LAYOUT_BLOCK);
+        outputs.assign(requiredOutputs, dequant_output ? DATA_LAYOUT_NCHW : DATA_LAYOUT_BLOCK);
         return getNetImpl(this)->defaultC0;
     }
 
@@ -455,7 +559,9 @@ public:
         return false;
     }
 
-    void quantizeInterleaveBlock(const Mat& fp32_nchw, Mat& int8_block, int C0) const
+    // with dynamic, quantizes as DynamicQuantizeLinear does, to uint8
+    void quantizeInterleaveBlock(const Mat& fp32_nchw, Mat& int8_block, int C0,
+                                 float sc, int zp, bool is_u8, bool dynamic) const
     {
         MatShape nchw = fp32_nchw.shape();
         if (nchw.layout == DATA_LAYOUT_UNKNOWN)
@@ -467,11 +573,9 @@ public:
         int C1 = (C + C0 - 1) / C0;
 
         MatShape blkshape = nchw.toLayout(DATA_LAYOUT_BLOCK, C0);
-        int8_block.fit(blkshape, inputIsU8 ? CV_8UC1 : CV_8SC1);
+        int8_block.fit(blkshape, is_u8 ? CV_8UC1 : CV_8SC1);
 
-        float inv_sc = input_sc > 0.f ? 1.f / input_sc : 0.f;
-        int zp = input_zp;
-        const bool is_u8 = inputIsU8;
+        float inv_sc = sc > 0.f ? 1.f / sc : 0.f;
         const float* src = fp32_nchw.ptr<float>();
         uint8_t* dst = int8_block.ptr<uint8_t>();
 
@@ -492,10 +596,18 @@ public:
                 int i1 = std::min((stripe + 1) * PIX_STRIPE, planesize);
                 for (int i = stripe * PIX_STRIPE; i < i1; i += BLK) {
                     int len = std::min(BLK, i1 - i);
-                    for (int c = 0; c < nzc; c++)
-                        quantizeRowInt8(src_block + (size_t)c * planesize + i, qbuf + c * BLK,
-                                        len, inv_sc, zp, is_u8);
+                    for (int c = 0; c < nzc; c++) {
+                        const float* s = src_block + (size_t)c * planesize + i;
+                        if (dynamic)
+                            dynamicQuantizeRow(s, qbuf + c * BLK, sc, zp, len);
+                        else
+                            quantizeRowInt8(s, qbuf + c * BLK, len, inv_sc, zp, is_u8);
+                    }
                     uint8_t* dst_px = dst_block + (size_t)i * C0;
+                    if (C0 == 8 && nzc == 8) {
+                        interleave8(qbuf, BLK, dst_px, len);
+                        continue;
+                    }
                     if (nzc < C0)
                         memset(dst_px, 0, (size_t)len * C0);
                     for (int c = 0; c < nzc; c++) {
@@ -678,7 +790,17 @@ public:
         int ninputs = (int)input_arrs.total();
         CV_Assert(ninputs >= 2 && !float_input && !addResidual);
 
-        const Mat& inp = input_arrs.getMat(0);
+        Mat inp = input_arrs.getMat(0);
+        float xScale = 1.f;
+        int zp = 0;
+        if (quantize_input) {
+            CV_Assert(dequant_output);
+            CV_CheckType(inp.type(), inp.type() == CV_32FC1, "DNN/ConvInteger: x must be float");
+            CV_Assert(inp.isContinuous());
+            dynamicQuantizeParams(inp.ptr<float>(), (int64_t)inp.total(), xScale, zp);
+            quantizeInterleaveBlock(inp, quantizedInput, netimpl_->defaultC0, xScale, zp, true, true);
+            inp = quantizedInput;
+        }
         MatShape inpshape = inp.shape();
         CV_Assert(inpshape.layout == DATA_LAYOUT_BLOCK);
         CV_CheckType(inp.type(), inp.type() == CV_8UC1 || inp.type() == CV_8SC1,
@@ -686,7 +808,6 @@ public:
         const bool isU8 = inp.type() == CV_8UC1;
         int C0 = inpshape.back();
 
-        int zp = 0;
         Mat zpm = ninputs > 2 ? input_arrs.getMat(2) : Mat();
         if (!zpm.empty()) {
             CV_CheckEQ(zpm.total(), (size_t)1, "DNN/ConvInteger: x_zero_point must be a scalar");
@@ -696,7 +817,7 @@ public:
         }
 
         bool dynamicWeights = !netimpl_->isConstArg(inputs[1]) ||
-                              (ninputs > 3 && !netimpl_->isConstArg(inputs[3]));
+                              (ninputs > 3 && inputs[3].idx > 0 && !netimpl_->isConstArg(inputs[3]));
         if (dynamicWeights || (weights.empty() && wshift.empty()))
             setWeightsInteger(input_arrs.getMat(1), ninputs > 3 ? input_arrs.getMat(3) : Mat(), C0);
 
@@ -705,17 +826,25 @@ public:
                                            ngroups, strides, dilations,
                                            pads, auto_pad, ceil_mode);
         int outkind = output_arrs.kind();
-        Mat out;
+        const MatShape finalshape = dequant_output ? outshape.toLayout(DATA_LAYOUT_NCHW) : outshape;
+        const int outtype = dequant_output ? CV_32F : CV_32S;
+        Mat out, res;
         if (outkind == _InputArray::STD_VECTOR_MAT) {
             std::vector<Mat>& outs = output_arrs.getMatVecRef();
             outs.resize(1);
-            outs[0].fit(outshape, CV_32S);
-            out = outs[0];
+            outs[0].fit(finalshape, outtype);
+            res = outs[0];
         } else {
             std::vector<UMat>& outs = output_arrs.getUMatVecRef();
             outs.resize(1);
-            outs[0].fit(outshape, CV_32S);
-            out.fit(outshape, CV_32S);
+            outs[0].fit(finalshape, outtype);
+            res.fit(finalshape, outtype);
+        }
+        if (dequant_output) {
+            sums.fit(outshape, CV_32S);
+            out = sums;
+        } else {
+            out = res;
         }
 
         if (inpshape != prevInpshape || wshape0 != prevWshape) {
@@ -757,8 +886,33 @@ public:
             weightsDW.release();
             wshift.release();
         }
+        if (dequant_output) {
+            const int K = wshape0[0], K0 = outshape.back();
+            CV_Assert(ninputs >= 5);
+            const Mat sc = input_arrs.getMat(4);
+            // a folded quantization has no weight scale when it was 1
+            if (!(quantize_input && sc.empty())) {
+                CV_CheckTypeEQ(sc.type(), CV_32F, "DNN/ConvInteger: the scale must be float");
+                CV_Check(sc.total(), sc.total() == 1 || sc.total() == (size_t)K,
+                         "DNN/ConvInteger: the scale must be a scalar or one value per channel");
+            }
+            epilogue.fit(2, alignSize(K, K0), CV_32F);
+            epilogue.setTo(Scalar::all(0));
+            float* esc = epilogue.ptr<float>(0);
+            float* ebias = epilogue.ptr<float>(1);
+            for (int k = 0; k < K; k++)
+                esc[k] = xScale * (sc.empty() ? 1.f : sc.ptr<float>()[sc.total() == 1 ? 0 : k]);
+            if (ninputs > 5) {
+                const Mat b = input_arrs.getMat(5);
+                CV_CheckTypeEQ(b.type(), CV_32F, "DNN/ConvInteger: the bias must be float");
+                CV_CheckEQ(b.total(), (size_t)K, "DNN/ConvInteger: one bias per channel");
+                memcpy(ebias, b.ptr<float>(), K * sizeof(float));
+            }
+            dequantizeBlock(sums, esc, ebias, dequantActiv,
+                            dequantActivParams.empty() ? nullptr : dequantActivParams.data(), res);
+        }
         if (outkind == _InputArray::STD_VECTOR_UMAT)
-            out.copyTo(output_arrs.getUMatVecRef()[0]);
+            res.copyTo(output_arrs.getUMatVecRef()[0]);
     }
 
     void forward(InputArrayOfArrays input_arrs,
@@ -863,7 +1017,7 @@ public:
             packWindows(inp_ref, C0);
             inp = &windowInput;
         } else if (float_input) {
-            quantizeInterleaveBlock(inp_ref, quantizedInput, C0);
+            quantizeInterleaveBlock(inp_ref, quantizedInput, C0, input_sc, input_zp, inputIsU8, false);
             inp = &quantizedInput;
         }
         const Mat& wts = useWindows ? winWeights : weights;
