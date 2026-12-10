@@ -2837,6 +2837,50 @@ TEST_P(Test_ONNX_layers, Quantized_MaxPool)
     testONNXModels("quantized_maxpool");
 }
 
+// Depthwise QLinearConv with 20 channels (a channel tail) on 3x3 and 5x5 kernels with strides 1 and 2,
+// no padding and an int8 input, next to the shapes the fast kernel leaves to the generic code
+// (7x7, dilation 2).
+TEST_P(Test_ONNX_layers, Quantized_Depthwise_Shapes)
+{
+    for (const char* name : {"quantized_dw_conv_k3s1", "quantized_dw_conv_k3s2", "quantized_dw_conv_k5s1",
+                             "quantized_dw_conv_k5s2", "quantized_dw_conv_k3s1_nopad", "quantized_dw_conv_k3s1_s8",
+                             "quantized_dw_conv_k7s1", "quantized_dw_conv_k3d2"})
+    {
+        SCOPED_TRACE(name);
+        testONNXModels(name);
+    }
+}
+
+// Dense QLinearConv with channel counts that are not a multiple of 8, on 3x3 (strides 1 and 2) and 1x1.
+TEST_P(Test_ONNX_layers, Quantized_Convolution_Tails)
+{
+    for (const char* name : {"quantized_conv_sdot_k3s1", "quantized_conv_sdot_k3s2", "quantized_conv_sdot_k1"})
+    {
+        SCOPED_TRACE(name);
+        testONNXModels(name);
+    }
+}
+
+// Quantized MaxPool, uint8 and int8, with padding, ceil mode and windows that overlap or not.
+TEST_P(Test_ONNX_layers, Quantized_MaxPool_Shapes)
+{
+    for (const char* name : {"quantized_maxpool_rows_k3s2p1", "quantized_maxpool_rows_k2s2",
+                             "quantized_maxpool_rows_k3s1", "quantized_maxpool_rows_k3s2_ceil",
+                             "quantized_maxpool_rows_k3s2p1_s8", "quantized_maxpool_rows_k2s2_s8",
+                             "quantized_maxpool_rows_k3s1_s8", "quantized_maxpool_rows_k3s2_ceil_s8"})
+    {
+        SCOPED_TRACE(name);
+        testONNXModels(name);
+    }
+}
+
+// QuantizeLinear and DequantizeLinear on rows of 5 values, shorter than a vector, to uint8 and int8.
+TEST_P(Test_ONNX_layers, QuantizeLinear_Tails)
+{
+    testONNXModels("quantize_linear_tails_u8");
+    testONNXModels("quantize_linear_tails_s8");
+}
+
 TEST_P(Test_ONNX_layers, Quantized_AvgPool)
 {
     testONNXModels("quantized_avgpool");
