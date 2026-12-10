@@ -145,8 +145,8 @@ bool convInt8SME(const void* inp, const void* residual, void* out, const ConvSta
                  int inp_zp, int out_zp, const int8_t* activLUT, bool inputIsU8, bool int32Out)
 {
 #if defined(CV_DNN_HAVE_SME_INT8)
-    static const bool enabled = sme_int8::available() &&
-        utils::getConfigurationParameterBool("OPENCV_DNN_CONV_INT8_SME", true);
+    static const bool available = sme_int8::available();
+    const bool enabled = available && utils::getConfigurationParameterBool("OPENCV_DNN_CONV_INT8_SME", true);
     const MatShape &is = cs.inpshape, &os = cs.outshape;
     if (!enabled || cs.depthwise || cs.ngroups != 1 || !weightsVNNI || !bias ||
         is.layout != DATA_LAYOUT_BLOCK || os.layout != DATA_LAYOUT_BLOCK || is.back() != 8 || os.back() != 8)

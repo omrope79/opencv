@@ -37,9 +37,9 @@ void matMulInt8PackB(const uchar* B, int nb, int K, int N, int delta, int8_t* pa
 // OPENCV_DNN_MATMUL_INT8_SME=0 turns it off.
 static bool smeInt8Enabled()
 {
-    static const bool enabled = sme_int8::available() && matMulInt8PackLayout() == 0 &&
-                                utils::getConfigurationParameterBool("OPENCV_DNN_MATMUL_INT8_SME", true);
-    return enabled;
+    static const bool available = sme_int8::available();
+    return available && matMulInt8PackLayout() == 0 &&
+           utils::getConfigurationParameterBool("OPENCV_DNN_MATMUL_INT8_SME", true);
 }
 
 // A in panels of 32 rows, [Mpad / 32][K4][32][4], k past K zero. Rows past M repeat the last row,
