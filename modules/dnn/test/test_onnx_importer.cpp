@@ -2902,6 +2902,42 @@ TEST_P(Test_ONNX_layers, QuantizeLinear_Tails)
     testONNXModels("quantize_linear_tails_s8");
 }
 
+// DynamicQuantizeLinear on rows with vector tails, on all-positive input and on a constant input.
+TEST_P(Test_ONNX_layers, DynamicQuantizeLinear_Shapes)
+{
+    for (const char* name : {"dynamic_quantize_linear_tails", "dynamic_quantize_linear_positive",
+                             "dynamic_quantize_linear_constant"})
+    {
+        SCOPED_TRACE(name);
+        testONNXModels(name);
+    }
+}
+
+// DynamicQuantizeLinear -> MatMulInteger -> Cast -> Mul with 3 to 130 rows and K and N tails.
+// The references come from ONNX Runtime with graph optimizations off, which quantizes the same way.
+TEST_P(Test_ONNX_layers, MatMulInteger_Dynamic_Shapes)
+{
+    for (const char* name : {"matmulinteger_dql_m3_k72_n40", "matmulinteger_dql_m8_k64_n48",
+                             "matmulinteger_dql_m37_k64_n48", "matmulinteger_dql_m130_k96_n80",
+                             "matmulinteger_dql_m37_k72_n40"})
+    {
+        SCOPED_TRACE(name);
+        testONNXModels(name);
+    }
+}
+
+// Int8 convolutions with long sums (3x3 over 16 and 24 channels, 1x1 over 128) and channel tails,
+// as QLinearConv and as DynamicQuantizeLinear -> ConvInteger.
+TEST_P(Test_ONNX_layers, Quantized_Convolution_Long_Sums)
+{
+    for (const char* name : {"quantized_conv_long_k3_c16", "quantized_conv_long_k1_c128_s2",
+                             "quantized_conv_long_k3_c24_s2", "convinteger_long_k3"})
+    {
+        SCOPED_TRACE(name);
+        testONNXModels(name);
+    }
+}
+
 TEST_P(Test_ONNX_layers, Quantized_AvgPool)
 {
     testONNXModels("quantized_avgpool");
