@@ -1062,6 +1062,14 @@ TEST(Fusion, ConvIntegerDequantization)
                              {"NaryEltwise", 0}, {"DynamicQuantizeLinear", 0}});
 }
 
+// DynamicQuantizeLinear -> MatMulInteger -> Cast -> Mul with a constant B becomes one MatMulInt8
+TEST(Fusion, MatMulIntegerDynamicQuantization)
+{
+    for (const char* name : {"matmulinteger_dql_m3_k72_n40", "matmulinteger_dql_m37_k64_n48"})
+        checkMatMulIntegerFusion(name, {{"MatMulInt8", 1}, {"Cast2", 0}, {"NaryEltwise", 0},
+                                        {"DynamicQuantizeLinear", 0}});
+}
+
 // A 1-D bias adds along the width, so it stays a separate Add
 TEST(Fusion, ConvIntegerRowBiasIsNotFused)
 {
