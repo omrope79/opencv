@@ -1156,7 +1156,7 @@ bool convInt8DepthwiseDot(const void* inp_, const void* residual_, void* out_, c
                           bool inputIsU8, bool int32Out)
 {
 #if CV_NEON && defined(CV_NEON_DOT) && CV_NEON_DOT
-    static const bool enabled = utils::getConfigurationParameterBool("OPENCV_DNN_INT8_DW_FAST", true);
+    const bool enabled = utils::getConfigurationParameterBool("OPENCV_DNN_INT8_DW_FAST", true);
     const int ks = cs.kshape[1], s = cs.strides[1];
     if (!enabled || !weights_ || !cs.depthwise || cs.nspatialdims != 2 || cs.inpshape.dims != 5 ||
         cs.outshape.dims != 5 || cs.inpshape.back() != 8 || cs.kshape[2] != ks || cs.strides[2] != s ||
