@@ -806,6 +806,20 @@ TEST(Fusion, AttentionQKVGroupingBatchMerge)
 
 // timm export: Q, K, V split off the [3, ...] QKV tensor by Split + Squeeze, Q scaled by a constant
 // or Q and K^T by scaled_dot_product_attention's runtime head_dim^-0.25.
+// x * 0.5 * (1 + tanh(sqrt(2/pi) * (x + 0.044715 * Pow(x, 3)))) after a Gemm folds into the Gemm
+TEST(Fusion, GeluPowTanhFoldsIntoGemm)
+{
+    const std::string name = "gelu_pow_tanh";
+    Net net = readNetFromONNX(findDataFile("dnn/onnx/models/" + name + ".onnx"), ENGINE_OPENCV);
+    ASSERT_TRUE(net.getMainGraph());
+    net.setInput(blobFromNPY(findDataFile("dnn/onnx/data/input_" + name + ".npy")));
+    Mat out = net.forward();
+    EXPECT_EQ(1, fusedCount(net, "Gemm"));
+    EXPECT_EQ(0, fusedCount(net, "NaryEltwise"));
+    EXPECT_EQ(0, fusedCount(net, "Tanh"));
+    normAssert(blobFromNPY(findDataFile("dnn/onnx/data/output_" + name + ".npy")), out, "", 1e-6, 1e-5);
+}
+
 TEST(Fusion, AttentionSplitSqueeze)
 {
     checkAttentionQKVGrouping("attention_split_squeeze");
