@@ -1050,6 +1050,25 @@ TEST(Fusion, MatMulIntegerNoZeroPointKeepsDynamicQuantize)
                              matMulIntegerKeepsDynamicQuantize);
 }
 
+// DynamicQuantizeLinear -> ConvInteger -> Cast -> Mul [-> Add] [-> Swish] becomes one Conv2Int8
+// that takes float input and gives float output
+TEST(Fusion, ConvIntegerDequantization)
+{
+    checkMatMulIntegerFusion("convinteger_fusion_swish", {{"Conv2Int8", 1}, {"Cast2", 0},
+                             {"NaryEltwise", 0}, {"Swish", 0}, {"DynamicQuantizeLinear", 0}});
+    checkMatMulIntegerFusion("convinteger_fusion_depthwise", {{"Conv2Int8", 1}, {"Cast2", 0},
+                             {"NaryEltwise", 0}, {"DynamicQuantizeLinear", 0}});
+    checkMatMulIntegerFusion("convinteger_fusion_1d", {{"Conv2Int8", 1}, {"Cast2", 0},
+                             {"NaryEltwise", 0}, {"DynamicQuantizeLinear", 0}});
+}
+
+// A 1-D bias adds along the width, so it stays a separate Add
+TEST(Fusion, ConvIntegerRowBiasIsNotFused)
+{
+    checkMatMulIntegerFusion("convinteger_fusion_row_bias", {{"Conv2Int8", 1}, {"Cast2", 0},
+                             {"NaryEltwise", 1}, {"DynamicQuantizeLinear", 0}});
+}
+
 // ConvTranspose2d(8->16) -> Add(residual): the Add fuses into TransformLayout.
 TEST(Fusion, TransformLayoutAddFusedMatchesUnfusedComputation)
 {
