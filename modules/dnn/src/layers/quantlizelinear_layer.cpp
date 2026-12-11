@@ -695,6 +695,71 @@ Ptr<QuantizeLinearLayer> QuantizeLinearLayer::create(const LayerParams& params)
     Opset 11 to 26 are covered.
 */
 
+// min(0, min(x)) and max(0, max(x)), over stripes in parallel.
+static void rangeWithZero(const float* x, int64_t total, float& xmin, float& xmax)
+{
+    const int64_t block = (int64_t)1 << 16;
+    const int nblocks = (int)((total + block - 1) / block);
+    std::vector<float> lo(nblocks, 0.f), hi(nblocks, 0.f);
+    parallel_for_(Range(0, nblocks), [&](const Range& r) {
+        for (int i = r.start; i < r.end; i++) {
+            const float* s = x + i * block;
+            const int64_t len = std::min(block, total - i * block);
+            float l = 0.f, h = 0.f;
+            int64_t j = 0;
+#if (CV_SIMD || CV_SIMD_SCALABLE)
+            const int VL = VTraits<v_float32>::vlanes();
+            v_float32 vl0 = vx_setzero_f32(), vl1 = vl0, vh0 = vl0, vh1 = vl0;
+            for (; j <= len - 2 * VL; j += 2 * VL) {
+                v_float32 a = vx_load(s + j), b = vx_load(s + j + VL);
+                vl0 = v_min(vl0, a); vh0 = v_max(vh0, a);
+                vl1 = v_min(vl1, b); vh1 = v_max(vh1, b);
+            }
+            l = v_reduce_min(v_min(vl0, vl1));
+            h = v_reduce_max(v_max(vh0, vh1));
+#endif
+            for (; j < len; j++) {
+                l = std::min(l, s[j]);
+                h = std::max(h, s[j]);
+            }
+            lo[i] = l; hi[i] = h;
+        }
+    });
+    xmin = 0.f; xmax = 0.f;
+    for (int i = 0; i < nblocks; i++) {
+        xmin = std::min(xmin, lo[i]);
+        xmax = std::max(xmax, hi[i]);
+    }
+}
+
+void dynamicQuantizeParams(const float* x, int64_t total, float& scale, int& zp)
+{
+    // data range forced to include zero, qmin = 0, qmax = 255
+    float xmin = 0.f, xmax = 0.f;
+    rangeWithZero(x, total, xmin, xmax);
+    scale = (xmax - xmin) / 255.f;
+    if (scale == 0.f)
+        scale = 1.f; // degenerate all-zero input: avoid divide-by-zero
+    // round-half-to-even + clamp to [0, 255], same as the ONNX reference
+    zp = saturate_cast<uint8_t>(0.f - xmin / scale);
+}
+
+// y = saturate(round(x / scale) + zp), rounded before adding zp so ties stay half-to-even
+void dynamicQuantizeRow(const float* src, uint8_t* dst, float scale, int zp, int64_t len)
+{
+#if defined(__x86_64__) || defined(_M_X64)
+    if (checkHardwareSupport(CV_CPU_AVX2)) {
+        quantizeLinearChunk_f32_avx2(src, dst, scale, zp, 0, 255, len);
+        return;
+    }
+#elif (CV_SIMD || CV_SIMD_SCALABLE)
+    quantizeLinearChunk_f32_simd(src, dst, scale, zp, 0, 255, len);
+    return;
+#endif
+    for (int64_t j = 0; j < len; j++)
+        dst[j] = saturate_cast<uint8_t>(cvRound(src[j] / scale) + zp);
+}
+
 class DynamicQuantizeLinearLayerImpl CV_FINAL : public DynamicQuantizeLinearLayer
 {
 public:
@@ -748,20 +813,10 @@ public:
         CV_Assert(inp.type() == CV_32F);
         CV_Assert(inp.isContinuous());
 
-        // Data range, forced to include zero (qmin = 0, qmax = 255 for uint8).
-        const float qmin = 0.f, qmax = 255.f;
-        double minVal = 0.0, maxVal = 0.0;
-        minMaxIdx(inp, &minVal, &maxVal);
-        float xmin = std::min(0.f, (float)minVal);
-        float xmax = std::max(0.f, (float)maxVal);
-
-        float y_scale = (xmax - xmin) / (qmax - qmin);
-        if (y_scale == 0.f)
-            y_scale = 1.f; // degenerate all-zero input: avoid divide-by-zero
-
-        // round-half-to-even + clamp to [0, 255], same as the ONNX reference.
-        float intermediate_zp = qmin - xmin / y_scale;
-        uint8_t y_zero_point = saturate_cast<uint8_t>(intermediate_zp);
+        float y_scale = 1.f;
+        int zp_i = 0;
+        dynamicQuantizeParams(inp.ptr<float>(), (int64_t)inp.total(), y_scale, zp_i);
+        uint8_t y_zero_point = (uint8_t)zp_i;
 
         MatShape inpshape = inp.shape();
         Mat outY, outScale, outZp;
@@ -791,17 +846,12 @@ public:
         const float* src = inp.ptr<float>();
         uint8_t* dst = outY.ptr<uint8_t>();
         int64_t total = (int64_t)inp.total();
-        int zp_i = (int)y_zero_point;
-        const int64_t block = 1024;
-        int64_t nblocks = (total + block - 1) / block;
-        parallel_for_(Range(0, (int)nblocks), [&](const Range& r) {
-            for (int i = r.start; i < r.end; i++) {
-                int64_t ofs = i * block;
-                int64_t len = std::min(block, total - ofs);
+        if (!quantizeLinearPerTensor_f32(src, dst, y_scale, zp_i, 0, 255, total)) {
+            quantizeLinearStriped(src, dst, total, 1024, [&](const float* s, uint8_t* d, int64_t len) {
                 for (int64_t j = 0; j < len; j++)
-                    dst[ofs + j] = saturate_cast<uint8_t>(cvRound(src[ofs + j] / y_scale) + zp_i);
-            }
-        });
+                    d[j] = saturate_cast<uint8_t>(cvRound(s[j] / y_scale) + zp_i);
+            });
+        }
 
         outScale.ptr<float>()[0] = y_scale;
         outZp.ptr<uint8_t>()[0] = y_zero_point;

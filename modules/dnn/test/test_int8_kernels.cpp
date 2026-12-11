@@ -76,4 +76,14 @@ INSTANTIATE_TEST_CASE_P(DepthwiseDot, Test_Int8Kernels_OnOff, testing::Combine(
     testing::Values("quantized_dw_conv_k3s1", "quantized_dw_conv_k3s2", "quantized_dw_conv_k5s1",
                     "quantized_dw_conv_k5s2", "quantized_dw_conv_k3s1_nopad", "quantized_dw_conv_k3s1_s8")));
 
+INSTANTIATE_TEST_CASE_P(ConvSME, Test_Int8Kernels_OnOff, testing::Combine(
+    testing::Values("OPENCV_DNN_CONV_INT8_SME"),
+    testing::Values("quantized_conv_long_k3_c16", "quantized_conv_long_k1_c128_s2",
+                    "quantized_conv_long_k3_c24_s2", "convinteger_long_k3")));
+
+INSTANTIATE_TEST_CASE_P(MatMulSME, Test_Int8Kernels_OnOff, testing::Combine(
+    testing::Values("OPENCV_DNN_MATMUL_INT8_SME"),
+    testing::Values("matmulinteger_dql_m8_k64_n48", "matmulinteger_dql_m37_k64_n48",
+                    "matmulinteger_dql_m130_k96_n80", "matmulinteger_dql_m37_k72_n40")));
+
 }}  // namespace

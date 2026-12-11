@@ -577,6 +577,14 @@ if(OPENCV_DNN_BACKEND_DEFAULT)
   ocv_append_source_file_compile_definitions("${CMAKE_CURRENT_LIST_DIR}/src/dnn_params.cpp" "OPENCV_DNN_BACKEND_DEFAULT=${OPENCV_DNN_BACKEND_DEFAULT}")
 endif()
 
+if(HAVE_SME_INTRINSICS)
+  # Only the streaming-mode int8 GEMM kernel is built with the SME flags; MatMulInt8 and Conv2Int8 call it.
+  set_property(SOURCE ${CMAKE_CURRENT_LIST_DIR}/src/int8layers/matmul_int8_sme.cpp APPEND_STRING PROPERTY COMPILE_FLAGS " ${CPU_SME_FLAGS_ON}")
+  foreach(_f matmul_int8_sme.cpp matmul_int8_kernels.dispatch.cpp conv2_int8_kernels.dispatch.cpp)
+    ocv_append_source_file_compile_definitions(${CMAKE_CURRENT_LIST_DIR}/src/int8layers/${_f} "CV_DNN_HAVE_SME_INT8=1")
+  endforeach()
+endif()
+
 ocv_install_used_external_targets(${libs} ${dnn_runtime_libs})
 
 ocv_glob_module_sources(${sources_options} SOURCES ${fw_srcs} ${webnn_srcs} ${MLAS_OBJECTS})

@@ -83,6 +83,10 @@ void expandGlobalPoolingParams(std::vector<size_t>& pads_begin, std::vector<size
 // Used in quantized model. It will return the (Max_element - Min_element)/127.
 double getWeightScale(const Mat& weightsMat);
 
+// DynamicQuantizeLinear: the uint8 scale and zero point of x, and one quantized row
+void dynamicQuantizeParams(const float* x, int64_t total, float& scale, int& zp);
+void dynamicQuantizeRow(const float* src, uint8_t* dst, float scale, int zp, int64_t len);
+
 // Several ONNX operations take list of integer's or float's,
 // e.g. to specify list of axes (Squeeze, Unsqueeze, Transpose, Reduce*, ...),
 // coordinates, repetitions etc. (Slice, Tile, ...), scale factors (Resize, ...).
