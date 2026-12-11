@@ -412,6 +412,41 @@ TEST(Fusion, ApplyTakesKernelPathThenAffinePath)
         EXPECT_FLOAT_EQ(2.f * (float)(i % 100) + 5.f, z.ptr<float>()[i]) << "affine i=" << i;
 }
 
+// A fused activation must give the same bits for any thread count: the vector and the
+// scalar tail of a kernel may round differently, so thread ranges must not cut a vector.
+TEST(Fusion, KernelPathDoesNotDependOnTheThreadCount)
+{
+    LayerParams lp;
+    Ptr<Layer> gelu = LayerFactory::createLayerInstance("Gelu", lp);
+    ASSERT_TRUE(gelu);
+    gelu->inputs.assign(1, Arg(1));
+    LayerMath m;
+    ConstOperand side;
+    ASSERT_TRUE(unfoldOf(gelu, m, side));
+    Ptr<AdjacencyGraph> expr = graphOf(m);
+    ASSERT_TRUE(expr);
+    expr->kernel = m.kernel;
+    PreparedFusion pf;
+    ASSERT_TRUE(pf.take(expr));
+    ASSERT_TRUE(pf.activationFn != nullptr);
+
+    int n = 7 * 3072 + 3;
+    Mat src(1, &n, CV_32F);
+    randu(src, -4.f, 4.f);
+    Mat ref = src.clone();
+    pf.activationFn(ref.ptr<float>(), ref.ptr<float>(), (size_t)n, nullptr);   // one uncut range
+
+    const int savedThreads = getNumThreads();
+    for (int nt : { 2, 3, 5, 10 })
+    {
+        setNumThreads(nt);
+        Mat y = src.clone();
+        pf.run(y);
+        EXPECT_EQ(0., cvtest::norm(y, ref, NORM_INF)) << "threads " << nt;
+    }
+    setNumThreads(savedThreads);
+}
+
 TEST(Fusion, ExpressionWithoutKernelOrAffineFormIsRefused)
 {
     // Evaluating it one value at a time would be slower than keeping it as its own layer.
@@ -767,6 +802,28 @@ TEST(Fusion, AttentionQKVGroupingSeqMerge)
 TEST(Fusion, AttentionQKVGroupingBatchMerge)
 {
     checkAttentionQKVGrouping("attention_qkv_grouping_batch_merge");
+}
+
+// timm export: Q, K, V split off the [3, ...] QKV tensor by Split + Squeeze, Q scaled by a constant
+// or Q and K^T by scaled_dot_product_attention's runtime head_dim^-0.25.
+// x * 0.5 * (1 + tanh(sqrt(2/pi) * (x + 0.044715 * Pow(x, 3)))) after a Gemm folds into the Gemm
+TEST(Fusion, GeluPowTanhFoldsIntoGemm)
+{
+    const std::string name = "gelu_pow_tanh";
+    Net net = readNetFromONNX(findDataFile("dnn/onnx/models/" + name + ".onnx"), ENGINE_OPENCV);
+    ASSERT_TRUE(net.getMainGraph());
+    net.setInput(blobFromNPY(findDataFile("dnn/onnx/data/input_" + name + ".npy")));
+    Mat out = net.forward();
+    EXPECT_EQ(1, fusedCount(net, "Gemm"));
+    EXPECT_EQ(0, fusedCount(net, "NaryEltwise"));
+    EXPECT_EQ(0, fusedCount(net, "Tanh"));
+    normAssert(blobFromNPY(findDataFile("dnn/onnx/data/output_" + name + ".npy")), out, "", 1e-6, 1e-5);
+}
+
+TEST(Fusion, AttentionSplitSqueeze)
+{
+    checkAttentionQKVGrouping("attention_split_squeeze");
+    checkAttentionQKVGrouping("attention_split_squeeze_runtime_scale");
 }
 
 TEST(Fusion, RMSNormCollapsesToOneLayer)
