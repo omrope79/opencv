@@ -25,6 +25,13 @@ void convInt8Block(const void* inp_, const void* residual_,
                    const int8_t* activLUT,
                    bool inputIsU8, bool int32Out);
 
+// Depthwise 3x3 / 5x5 on dot products. Packs the weights into dwWeights on first use;
+// false if this build or the layer shape is not covered.
+bool convInt8DepthwiseDot(const void* inp_, const void* residual_, void* out_, const ConvState& cs,
+                          const void* weights_, Mat& dwWeights, const int* bias, const int* biasVNNI_,
+                          const float* multiplier, int inp_zp, int out_zp, const int8_t* activLUT,
+                          bool inputIsU8, bool int32Out);
+
 // VNNI kernel of the legacy int8 convolution layer (im2col + GEMM).
 // Only the AVX_VNNI and AVX512_CLX builds of this file define it.
 void fastConvVNNI( const int8_t* weights, size_t wstep, const int* bias,
@@ -91,6 +98,20 @@ template<bool INT32_OUT> using ConvInt8Out = std::conditional_t<INT32_OUT, int32
             vst1_s8(optr, p8); \
         } \
     } \
+}
+
+// x holds the 8 input channels of pixel e in lanes 0-1 and of pixel o in lanes 2-3. The lane
+// form of SDOT reads them in place, so the pixels need no broadcast.
+#define CONV_NEON_MAC2(e, o, x_) { \
+    int8x16_t x = veorq_s8(x_, v_xor); \
+    s##e##_lo = vdotq_laneq_s32(s##e##_lo, wg0, x, 0); \
+    s##e##_hi = vdotq_laneq_s32(s##e##_hi, wg1, x, 0); \
+    s##e##_lo = vdotq_laneq_s32(s##e##_lo, wg2, x, 1); \
+    s##e##_hi = vdotq_laneq_s32(s##e##_hi, wg3, x, 1); \
+    s##o##_lo = vdotq_laneq_s32(s##o##_lo, wg0, x, 2); \
+    s##o##_hi = vdotq_laneq_s32(s##o##_hi, wg1, x, 2); \
+    s##o##_lo = vdotq_laneq_s32(s##o##_lo, wg2, x, 3); \
+    s##o##_hi = vdotq_laneq_s32(s##o##_hi, wg3, x, 3); \
 }
 
 template<bool INT32_OUT>
@@ -234,22 +255,10 @@ static void convInt8BlockNEON(const void* inp_, const void* residual_,
                         int8x16_t wg3 = vld1q_s8(wptr + 48);
 
                         const int8_t* ip = inpptr;
-                        #define CONV_NEON_MAC_1x1(j) { \
-                            int8x16_t x_lo = veorq_s8(vreinterpretq_s8_s32( \
-                                vdupq_n_s32(*(const int32_t*)&ip[0])), v_xor); \
-                            int8x16_t x_hi = veorq_s8(vreinterpretq_s8_s32( \
-                                vdupq_n_s32(*(const int32_t*)&ip[4])), v_xor); \
-                            s##j##_lo = vdotq_s32(s##j##_lo, x_lo, wg0); \
-                            s##j##_hi = vdotq_s32(s##j##_hi, x_lo, wg1); \
-                            s##j##_lo = vdotq_s32(s##j##_lo, x_hi, wg2); \
-                            s##j##_hi = vdotq_s32(s##j##_hi, x_hi, wg3); \
-                            ip += C0; \
-                        }
-                        CONV_NEON_MAC_1x1(0); CONV_NEON_MAC_1x1(1);
-                        CONV_NEON_MAC_1x1(2); CONV_NEON_MAC_1x1(3);
-                        CONV_NEON_MAC_1x1(4); CONV_NEON_MAC_1x1(5);
-                        CONV_NEON_MAC_1x1(6); CONV_NEON_MAC_1x1(7);
-                        #undef CONV_NEON_MAC_1x1
+                        CONV_NEON_MAC2(0, 1, vld1q_s8(ip));
+                        CONV_NEON_MAC2(2, 3, vld1q_s8(ip + 2 * C0));
+                        CONV_NEON_MAC2(4, 5, vld1q_s8(ip + 4 * C0));
+                        CONV_NEON_MAC2(6, 7, vld1q_s8(ip + 6 * C0));
 
                         inpptr += iplanesize;
                     }
@@ -279,22 +288,10 @@ static void convInt8BlockNEON(const void* inp_, const void* residual_,
                         int8x16_t wg2 = vld1q_s8(wptr + 32);
                         int8x16_t wg3 = vld1q_s8(wptr + 48);
                         const int8_t* ip = inpptr;
-                        #define CONV_NEON_MAC_T(j) { \
-                            int8x16_t x_lo = veorq_s8(vreinterpretq_s8_s32( \
-                                vdupq_n_s32(*(const int32_t*)&ip[0])), v_xor); \
-                            int8x16_t x_hi = veorq_s8(vreinterpretq_s8_s32( \
-                                vdupq_n_s32(*(const int32_t*)&ip[4])), v_xor); \
-                            s##j##_lo = vdotq_s32(s##j##_lo, x_lo, wg0); \
-                            s##j##_hi = vdotq_s32(s##j##_hi, x_lo, wg1); \
-                            s##j##_lo = vdotq_s32(s##j##_lo, x_hi, wg2); \
-                            s##j##_hi = vdotq_s32(s##j##_hi, x_hi, wg3); \
-                            ip += C0; \
-                        }
-                        CONV_NEON_MAC_T(0); CONV_NEON_MAC_T(1);
-                        CONV_NEON_MAC_T(2); CONV_NEON_MAC_T(3);
-                        CONV_NEON_MAC_T(4); CONV_NEON_MAC_T(5);
-                        CONV_NEON_MAC_T(6); CONV_NEON_MAC_T(7);
-                        #undef CONV_NEON_MAC_T
+                        CONV_NEON_MAC2(0, 1, vld1q_s8(ip));
+                        CONV_NEON_MAC2(2, 3, vld1q_s8(ip + 2 * C0));
+                        CONV_NEON_MAC2(4, 5, vld1q_s8(ip + 4 * C0));
+                        CONV_NEON_MAC2(6, 7, vld1q_s8(ip + 6 * C0));
                         inpptr += iplanesize;
                     }
                     CONV_NEON_STORE(0); CONV_NEON_STORE(1);
@@ -411,16 +408,7 @@ static void convInt8BlockNEON(const void* inp_, const void* residual_,
                 int32x4_t s6_lo = vbias_lo, s6_hi = vbias_hi;
                 int32x4_t s7_lo = vbias_lo, s7_hi = vbias_hi;
 
-                #define CONV_NEON_MAC(j) { \
-                    int8x16_t x_lo = veorq_s8(vreinterpretq_s8_s32( \
-                        vdupq_n_s32(*(const int32_t*)&inptr[(j)][0])), v_xor); \
-                    int8x16_t x_hi = veorq_s8(vreinterpretq_s8_s32( \
-                        vdupq_n_s32(*(const int32_t*)&inptr[(j)][4])), v_xor); \
-                    s##j##_lo = vdotq_s32(s##j##_lo, x_lo, wg0); \
-                    s##j##_hi = vdotq_s32(s##j##_hi, x_lo, wg1); \
-                    s##j##_lo = vdotq_s32(s##j##_lo, x_hi, wg2); \
-                    s##j##_hi = vdotq_s32(s##j##_hi, x_hi, wg3); \
-                }
+                #define CONV_NEON_LOAD2(e, o) vcombine_s8(vld1_s8(inptr[e]), vld1_s8(inptr[o]))
 
                 if (all_inner) {
                     for (int i = 0; i < ksize_l; i++) {
@@ -440,10 +428,10 @@ static void convInt8BlockNEON(const void* inp_, const void* residual_,
                             int8x16_t wg2 = vld1q_s8(wptr + 32);
                             int8x16_t wg3 = vld1q_s8(wptr + 48);
 
-                            CONV_NEON_MAC(0); CONV_NEON_MAC(1);
-                            CONV_NEON_MAC(2); CONV_NEON_MAC(3);
-                            CONV_NEON_MAC(4); CONV_NEON_MAC(5);
-                            CONV_NEON_MAC(6); CONV_NEON_MAC(7);
+                            CONV_NEON_MAC2(0, 1, CONV_NEON_LOAD2(0, 1));
+                            CONV_NEON_MAC2(2, 3, CONV_NEON_LOAD2(2, 3));
+                            CONV_NEON_MAC2(4, 5, CONV_NEON_LOAD2(4, 5));
+                            CONV_NEON_MAC2(6, 7, CONV_NEON_LOAD2(6, 7));
 
                             for (int j = 0; j < SPAT_BLOCK_SIZE; j++)
                                 inptr[j] += iplanesize_l;
@@ -477,17 +465,17 @@ static void convInt8BlockNEON(const void* inp_, const void* residual_,
                             int8x16_t wg2 = vld1q_s8(wptr + 32);
                             int8x16_t wg3 = vld1q_s8(wptr + 48);
 
-                            CONV_NEON_MAC(0); CONV_NEON_MAC(1);
-                            CONV_NEON_MAC(2); CONV_NEON_MAC(3);
-                            CONV_NEON_MAC(4); CONV_NEON_MAC(5);
-                            CONV_NEON_MAC(6); CONV_NEON_MAC(7);
+                            CONV_NEON_MAC2(0, 1, CONV_NEON_LOAD2(0, 1));
+                            CONV_NEON_MAC2(2, 3, CONV_NEON_LOAD2(2, 3));
+                            CONV_NEON_MAC2(4, 5, CONV_NEON_LOAD2(4, 5));
+                            CONV_NEON_MAC2(6, 7, CONV_NEON_LOAD2(6, 7));
 
                             for (int j = 0; j < SPAT_BLOCK_SIZE; j++)
                                 inptr[j] += inpstep[j];
                         }
                     }
                 }
-                #undef CONV_NEON_MAC
+                #undef CONV_NEON_LOAD2
 
                 CONV_NEON_STORE(0); CONV_NEON_STORE(1);
                 CONV_NEON_STORE(2); CONV_NEON_STORE(3);
@@ -556,6 +544,7 @@ static void convInt8BlockNEON(const void* inp_, const void* residual_,
 }
 #undef CONV_NEON_STORE
 #undef CONV_NEON_STORE32
+#undef CONV_NEON_MAC2
 #endif // CV_NEON && CV_NEON_DOT
 
 #if CV_RVV
@@ -980,6 +969,224 @@ static inline void storeInt32x8(int32_t* dst, __m256i v, int n)
 }
 #endif
 
+#if CV_NEON && defined(__aarch64__)
+// One pixel's 8 channels as u8 widened to s16 (int8 input is flipped to u8 by vxor).
+static inline int16x8_t dwLoadNEON(const int8_t* ip, uint8x8_t vxor)
+{
+    return vreinterpretq_s16_u16(vmovl_u8(veor_u8(vld1_u8((const uint8_t*)ip), vxor)));
+}
+
+static inline void dwMacNEON(int32x4_t& a0, int32x4_t& a1, int16x8_t x, int16x8_t w)
+{
+    a0 = vmlal_s16(a0, vget_low_s16(x), vget_low_s16(w));
+    a1 = vmlal_high_s16(a1, x, w);
+}
+
+// Requantizes one pixel's accumulators and writes its first n_g channels, as the AVX2 path does.
+template<bool INT32_OUT>
+static inline void dwStoreNEON(ConvInt8Out<INT32_OUT>* optr, const int8_t* rptr,
+                               int32x4_t a0, int32x4_t a1, float32x4_t m0, float32x4_t m1,
+                               float32x4_t vzp, const int8_t* activLUT, bool inputIsU8, int n_g)
+{
+    if constexpr (INT32_OUT) {
+        alignas(16) int32_t buf[8];
+        vst1q_s32(buf, a0); vst1q_s32(buf + 4, a1);
+        memcpy(optr, buf, n_g * sizeof(int32_t));
+    } else {
+        float32x4_t f0 = vaddq_f32(vmulq_f32(vcvtq_f32_s32(a0), m0), vzp);
+        float32x4_t f1 = vaddq_f32(vmulq_f32(vcvtq_f32_s32(a1), m1), vzp);
+        if (rptr) {
+            int16x8_t r16 = vmovl_s8(vld1_s8(rptr));
+            f0 = vaddq_f32(f0, vsubq_f32(vcvtq_f32_s32(vmovl_s16(vget_low_s16(r16))), vzp));
+            f1 = vaddq_f32(f1, vsubq_f32(vcvtq_f32_s32(vmovl_high_s16(r16)), vzp));
+        }
+        int16x8_t p16 = vcombine_s16(vqmovn_s32(vcvtnq_s32_f32(f0)), vqmovn_s32(vcvtnq_s32_f32(f1)));
+        uint8x8_t p8 = inputIsU8 ? vqmovun_s16(p16) : vreinterpret_u8_s8(vqmovn_s16(p16));
+        if (!activLUT && n_g == 8) {
+            vst1_u8((uint8_t*)optr, p8);
+            return;
+        }
+        alignas(8) uint8_t tmp[8];
+        vst1_u8(tmp, p8);
+        if (!activLUT)
+            memcpy(optr, tmp, n_g);
+        else if (inputIsU8)
+            for (int j = 0; j < n_g; j++)
+                ((uint8_t*)optr)[j] = (uint8_t)activLUT[tmp[j]];
+        else
+            for (int j = 0; j < n_g; j++)
+                optr[j] = activLUT[(int)(int8_t)tmp[j] + 128];
+    }
+}
+#endif
+
+#if CV_NEON && defined(CV_NEON_DOT) && CV_NEON_DOT
+// Depthwise 3x3/5x5 on SDOT over 4 taps: entry u of a padded row holds each channel's columns S*u..S*u+3.
+// u8 input is flipped to s8 and the bias takes 128 * the weight sum.
+template<bool INT32_OUT, int KS, int S>
+static void convInt8DepthwiseNEON(const int8_t* inp, const int8_t* residual, ConvInt8Out<INT32_OUT>* out,
+                                  const ConvState& cs, const int8_t* wpk, const int* wsum, const int* bias,
+                                  const float* multiplier, int inp_zp, int out_zp, const int8_t* activLUT,
+                                  bool inputIsU8)
+{
+    constexpr int C0 = 8, NG = (KS + 3) / 4;
+    const MatShape &is = cs.inpshape, &os = cs.outshape;
+    const int N = os[0], K = os.channels(), K1 = (K + C0 - 1) / C0, C1 = (is.channels() + C0 - 1) / C0;
+    const int H = os[2], W = os[3], Hi = is[2], Wi = is[3];
+    const int padT = cs.pads[1], padL = cs.pads[2];
+    // entries of a rewritten row: output pixel x, tap group gi reads entry x + gi * 4 / S
+    constexpr int GS = 4 / S;
+    const int WB = (W + 7) / 8 * 8, Wt = WB + GS * (NG - 1), Wr = (Wt - 1) * S + 4;
+    const size_t iplane = (size_t)Hi * Wi * C0, oplane = (size_t)H * W * C0;
+    const int nthreads = std::max(1, getNumThreads());
+    const int wanted = std::max(1, (nthreads * 4 + N * K1 - 1) / (N * K1));
+    const int rowsPerTask = std::max(1, (H + wanted - 1) / wanted), ntiles = (H + rowsPerTask - 1) / rowsPerTask;
+    constexpr int R = KS + S - 1;  // ring of rewritten rows: one output row needs KS, the next adds S
+    const uint8_t flipb = inputIsU8 ? 0x80 : 0;
+    const uint64_t zpword = 0x0101010101010101ULL * (uint8_t)(inp_zp ^ flipb);
+    const uint8x16_t flip = vdupq_n_u8(flipb);
+    // gathers channel c's 4 columns into bytes 4c..4c+3
+    static const uint8_t tidx[32] = {0, 8, 16, 24, 1, 9, 17, 25, 2, 10, 18, 26, 3, 11, 19, 27,
+                                     4, 12, 20, 28, 5, 13, 21, 29, 6, 14, 22, 30, 7, 15, 23, 31};
+    const uint8x16_t ti0 = vld1q_u8(tidx), ti1 = vld1q_u8(tidx + 16);
+
+    parallel_for_(Range(0, N * K1 * ntiles), [&](const Range& range) {
+        AutoBuffer<uint64_t> raw_(Wr);
+        AutoBuffer<int8_t> tbuf_((size_t)R * Wt * 32 + 16);
+        uint64_t* raw = raw_.data();
+        int8_t* tbuf = alignPtr(tbuf_.data(), 16);
+        for (int task = range.start; task < range.end; task++) {
+            const int nk = task / ntiles, tile = task - nk * ntiles, n = nk / K1, k1 = nk - n * K1;
+            const int y0 = tile * rowsPerTask, y1 = std::min(H, y0 + rowsPerTask);
+            const int g0 = k1 * C0, ng = std::min(C0, K - g0);
+
+            const int8_t (*wq)[NG][32] = (const int8_t (*)[NG][32])(wpk + (size_t)k1 * KS * NG * 32);
+            alignas(16) int32_t bbuf[C0] = {0};
+            alignas(16) float mbuf[C0] = {0};
+            for (int j = 0; j < ng; j++) {
+                bbuf[j] = bias[g0 + j] + 128 * wsum[g0 + j];
+                mbuf[j] = multiplier[g0 + j];
+            }
+            const int32x4_t vb0 = vld1q_s32(bbuf), vb1 = vld1q_s32(bbuf + 4);
+            const float32x4_t m0 = vld1q_f32(mbuf), m1 = vld1q_f32(mbuf + 4);
+            const float32x4_t vzp = vdupq_n_f32((float)out_zp);
+
+            const uint64_t* src = (const uint64_t*)(inp + (size_t)(n * C1 + k1) * iplane);
+            const int yi0 = y0 * S - padT;
+            const int xl = std::min(Wr, padL), xr = std::max(xl, std::min(Wr, padL + Wi));
+            auto rewriteRow = [&](int r) {
+                const int yi = yi0 + r;
+                const bool inside = (unsigned)yi < (unsigned)Hi;
+                for (int x = 0; x < (inside ? xl : Wr); x++) raw[x] = zpword;
+                if (inside) {
+                    const uint8_t* s8 = (const uint8_t*)(src + (size_t)yi * Wi);
+                    int x = xl;
+                    for (; x + 2 <= xr; x += 2)
+                        vst1q_u8((uint8_t*)(raw + x), veorq_u8(vld1q_u8(s8 + (x - xl) * 8), flip));
+                    if (x < xr)
+                        vst1_u8((uint8_t*)(raw + x), veor_u8(vld1_u8(s8 + (x - xl) * 8), vget_low_u8(flip)));
+                    for (x = xr; x < Wr; x++) raw[x] = zpword;
+                }
+                uint8_t* t = (uint8_t*)tbuf + (size_t)(r % R) * Wt * 32;
+                for (int u = 0; u < Wt; u++, t += 32) {
+                    const uint8x16x2_t c4 = vld1q_u8_x2((const uint8_t*)(raw + u * S));
+                    vst1q_u8(t, vqtbl2q_u8(c4, ti0));
+                    vst1q_u8(t + 16, vqtbl2q_u8(c4, ti1));
+                }
+            };
+            for (int r = 0; r < KS - S; r++) rewriteRow(r);
+
+            ConvInt8Out<INT32_OUT>* outbase = out + (size_t)(n * K1 + k1) * oplane;
+            const int8_t* resbase = residual ? residual + (size_t)(n * K1 + k1) * oplane : nullptr;
+            for (int y = y0; y < y1; y++) {
+                const int r0 = (y - y0) * S;
+                for (int r = r0 + KS - S; r < r0 + KS; r++) rewriteRow(r);
+                for (int xb = 0; xb < W; xb += 8) {
+                    int32x4_t a00 = vb0, a01 = vb1, a10 = vb0, a11 = vb1, a20 = vb0, a21 = vb1;
+                    int32x4_t a30 = vb0, a31 = vb1, a40 = vb0, a41 = vb1, a50 = vb0, a51 = vb1;
+                    int32x4_t a60 = vb0, a61 = vb1, a70 = vb0, a71 = vb1;
+                    for (int ky = 0; ky < KS; ky++) {
+                        const int8_t* tr = tbuf + ((size_t)((r0 + ky) % R) * Wt + xb) * 32;
+                        for (int gi = 0; gi < NG; gi++) {
+                            const int8x16_t wl = vld1q_s8(wq[ky][gi]), wh = vld1q_s8(wq[ky][gi] + 16);
+                            const int8_t* q = tr + gi * GS * 32;
+                            #define DW_DOT(j) a##j##0 = vdotq_s32(a##j##0, vld1q_s8(q + (j) * 32), wl); \
+                                              a##j##1 = vdotq_s32(a##j##1, vld1q_s8(q + (j) * 32 + 16), wh);
+                            DW_DOT(0) DW_DOT(1) DW_DOT(2) DW_DOT(3) DW_DOT(4) DW_DOT(5) DW_DOT(6) DW_DOT(7)
+                            #undef DW_DOT
+                        }
+                    }
+                    const int nx = std::min(8, W - xb);
+                    const size_t p = (size_t)y * W + xb;
+                    #define DW_ST(j) if (j < nx) dwStoreNEON<INT32_OUT>(outbase + (p + j) * C0, \
+                        resbase ? resbase + (p + j) * C0 : nullptr, a##j##0, a##j##1, m0, m1, vzp, activLUT, inputIsU8, ng);
+                    DW_ST(0) DW_ST(1) DW_ST(2) DW_ST(3) DW_ST(4) DW_ST(5) DW_ST(6) DW_ST(7)
+                    #undef DW_ST
+                }
+            }
+        }
+    });
+}
+
+// Weights as [8-channel block][ky][tap group][channel][4 taps], zero past the kernel, then the
+// int32 weight sum of each channel.
+static void packDepthwiseDot(const int8_t* wdata, int K, int KS, int C1Max, Mat& dst)
+{
+    const int K1 = (K + 7) / 8, NG = (KS + 3) / 4, KK = KS * KS;
+    const size_t wbytes = (size_t)K1 * KS * NG * 32;
+    dst.create(1, (int)(wbytes + (size_t)K1 * 8 * sizeof(int)), CV_8S);
+    dst.setTo(Scalar::all(0));
+    int8_t* wq = dst.ptr<int8_t>();
+    int* wsum = (int*)(wq + wbytes);
+    for (int g = 0; g < K; g++) {
+        const int k1 = g / 8, j = g % 8;
+        for (int i = 0; i < KK; i++) {
+            const int w = wdata[((size_t)g * KK + i) * C1Max * 64 + (size_t)j * 8];
+            const int ky = i / KS, kx = i - ky * KS;
+            wq[(((size_t)k1 * KS + ky) * NG + kx / 4) * 32 + (j / 4) * 16 + (j % 4) * 4 + kx % 4] = (int8_t)w;
+            wsum[g] += w;
+        }
+    }
+}
+#endif
+
+bool convInt8DepthwiseDot(const void* inp_, const void* residual_, void* out_, const ConvState& cs,
+                          const void* weights_, Mat& dwWeights, const int* bias, const int* biasVNNI_,
+                          const float* multiplier, int inp_zp, int out_zp, const int8_t* activLUT,
+                          bool inputIsU8, bool int32Out)
+{
+#if CV_NEON && defined(CV_NEON_DOT) && CV_NEON_DOT
+    const bool enabled = utils::getConfigurationParameterBool("OPENCV_DNN_INT8_DW_FAST", true);
+    const int ks = cs.kshape[1], s = cs.strides[1];
+    if (!enabled || !weights_ || !cs.depthwise || cs.nspatialdims != 2 || cs.inpshape.dims != 5 ||
+        cs.outshape.dims != 5 || cs.inpshape.back() != 8 || cs.kshape[2] != ks || cs.strides[2] != s ||
+        cs.dilations[1] != 1 || cs.dilations[2] != 1 || (ks != 3 && ks != 5) || (s != 1 && s != 2))
+        return false;
+    const int K = cs.outshape.channels(), K1 = (K + 7) / 8;
+    if (dwWeights.empty())
+        packDepthwiseDot((const int8_t*)weights_, K, ks, cs.wshape[3], dwWeights);
+    const int8_t* wq = dwWeights.ptr<int8_t>();
+    const int* wsum = (const int*)(wq + (size_t)K1 * ks * ((ks + 3) / 4) * 32);
+    const int* b = biasVNNI_ ? biasVNNI_ : bias;
+    const int8_t* i8 = (const int8_t*)inp_;
+    const int8_t* r8 = (const int8_t*)residual_;
+    #define DW_RUN(T, KS_, S_) convInt8DepthwiseNEON<T, KS_, S_>(i8, r8, (ConvInt8Out<T>*)out_, cs, wq, wsum, b, \
+                                   multiplier, inp_zp, out_zp, activLUT, inputIsU8)
+    #define DW_RUN2(T) if (ks == 3) { if (s == 1) DW_RUN(T, 3, 1); else DW_RUN(T, 3, 2); } \
+                       else { if (s == 1) DW_RUN(T, 5, 1); else DW_RUN(T, 5, 2); }
+    if (int32Out) { DW_RUN2(true) } else { DW_RUN2(false) }
+    #undef DW_RUN2
+    #undef DW_RUN
+    return true;
+#else
+    CV_UNUSED(inp_); CV_UNUSED(residual_); CV_UNUSED(out_); CV_UNUSED(cs); CV_UNUSED(weights_);
+    CV_UNUSED(dwWeights); CV_UNUSED(bias); CV_UNUSED(biasVNNI_); CV_UNUSED(multiplier); CV_UNUSED(inp_zp);
+    CV_UNUSED(out_zp); CV_UNUSED(activLUT); CV_UNUSED(inputIsU8); CV_UNUSED(int32Out);
+    return false;
+#endif
+}
+
+
 // INT8 depthwise convolution kernel (ngroups==K==C, Kg==Cg==1).
 template<bool INT32_OUT>
 static void convInt8BlockDepthwise(const void* inp_, const void* residual_,
@@ -1035,10 +1242,19 @@ static void convInt8BlockDepthwise(const void* inp_, const void* residual_,
 
     // Spatial tiling: split planeblocks into ntiles tiles so the total task count
     // is N*K1*ntiles, giving all threads work even when K is small (e.g. K=16 → K1=2).
-    constexpr int SB_TILE = 8;
     int nthreads = std::max(1, cv::getNumThreads());
+#if CV_NEON && defined(__aarch64__)
+    // ~4 tasks per thread: whole rows when there are enough of them,
+    // otherwise (e.g. a 1D conv) pieces of rows, at least 8 pixels each.
+    int nrows = D_ * H_;
+    int wanted = std::max(1, (nthreads * 4 + N * K1 - 1) / (N * K1));
+    int TILE = nrows >= wanted ? (nrows + wanted - 1) / wanted * W_
+                               : std::max(8, ((planeblocks_ + wanted - 1) / wanted + 7) & ~7);
+#else
+    constexpr int SB_TILE = 8;
     int TILE = std::max(SB_TILE,
         ((planeblocks_ + nthreads * 4 - 1) / (nthreads * 4) + SB_TILE - 1) & ~(SB_TILE - 1));
+#endif
     int ntiles = (planeblocks_ + TILE - 1) / TILE;
     int total_tasks = N * K1 * ntiles;
 #if CV_AVX2 && (defined(__x86_64__) || defined(_M_X64))
@@ -1312,6 +1528,115 @@ static void convInt8BlockDepthwise(const void* inp_, const void* residual_,
                 continue;
             }
 #endif // CV_AVX2
+
+#if CV_NEON && defined(__aarch64__)
+            if (ksize <= 128) {
+                int n_g = g_end - g_start;
+                constexpr int SB = 8;
+                alignas(16) int16_t wbuf[128 * K0];
+                alignas(16) int32_t bbuf[K0] = {0};
+                alignas(16) float mbuf[K0] = {0};
+                for (int i = 0; i < ksize; i++) {
+                    for (int j = 0; j < K0; j++) {
+                        int g = g_start + j;
+                        wbuf[i * K0 + j] = j < n_g ? wdata[(size_t)g * ksize * C1Max * C0 * K0
+                                                         + (size_t)i * C1Max * C0 * K0
+                                                         + (size_t)(g % C0) * K0] : 0;
+                    }
+                }
+                for (int j = 0; j < n_g; j++) {
+                    bbuf[j] = bias[g_start + j];
+                    mbuf[j] = multiplier[g_start + j];
+                }
+                const int32x4_t vb0 = vld1q_s32(bbuf), vb1 = vld1q_s32(bbuf + 4);
+                const float32x4_t m0 = vld1q_f32(mbuf), m1 = vld1q_f32(mbuf + 4);
+                const float32x4_t vzp = vdupq_n_f32((float)out_zp);
+                const uint8x8_t vxor = vdup_n_u8(inputIsU8 ? 0 : 0x80);
+                const int16x8_t vpad = vdupq_n_s16((int16_t)(inputIsU8 ? inp_zp
+                                                   : (int)(uint8_t)((uint8_t)inp_zp ^ 0x80u)));
+                const int step = Sx * C0;
+
+                // the tile in row segments [x0, x1); each goes in blocks of 8 pixels, the last one shifted back
+                for (int p0 = p_task_start; p0 < p_task_end; ) {
+                    int zy = p0 / W, row0 = zy * W;
+                    int x0 = p0 - row0, x1 = std::min(W, x0 + (p_task_end - p0));
+                    p0 = row0 + x1;
+                    int zj = zy / H, yj = zy - zj * H;
+                    bool zy_inner = (zj >= innerZ0 && zj < innerZ1) && (yj >= innerY0 && yj < innerY1);
+                    int zi0 = zj * Sz - padZ, yi0 = yj * Sy - padY;
+
+                    if (x1 - x0 < SB) {
+                        // short segments: one pixel at a time, all 8 channels at once
+                        for (int xj = x0; xj < x1; xj++) {
+                            int xi0 = xj * Sx - padX;
+                            int32x4_t a0 = vb0, a1 = vb1;
+                            for (int i = 0; i < ksize; i++) {
+                                int zi = zi0 + ofsZYX[i*3], yi = yi0 + ofsZYX[i*3+1], xi = xi0 + ofsZYX[i*3+2];
+                                int16x8_t x = vpad;
+                                if ((unsigned)zi < (unsigned)Di && (unsigned)yi < (unsigned)Hi &&
+                                    (unsigned)xi < (unsigned)Wi)
+                                    x = dwLoadNEON(inpbaseptr + (((zi * Hi) + yi) * Wi + xi) * C0, vxor);
+                                dwMacNEON(a0, a1, x, vld1q_s16(wbuf + i * K0));
+                            }
+                            dwStoreNEON<INT32_OUT>(outbase + (row0 + xj) * K0,
+                                                   resbase ? resbase + (row0 + xj) * K0 : nullptr,
+                                                   a0, a1, m0, m1, vzp, activLUT, inputIsU8, n_g);
+                        }
+                        continue;
+                    }
+
+                    for (int xb = x0; xb < x1; xb += SB) {
+                        int xj = std::min(xb, x1 - SB);
+                        int p = row0 + xj, xi0 = xj * Sx - padX;
+                        int32x4_t a00 = vb0, a01 = vb1, a10 = vb0, a11 = vb1, a20 = vb0, a21 = vb1;
+                        int32x4_t a30 = vb0, a31 = vb1, a40 = vb0, a41 = vb1, a50 = vb0, a51 = vb1;
+                        int32x4_t a60 = vb0, a61 = vb1, a70 = vb0, a71 = vb1;
+                        if (zy_inner && xj >= innerX0 && xj + SB <= innerX1) {
+                            // no bounds checks
+                            for (int i = 0; i < ksize; i++) {
+                                const int16x8_t w = vld1q_s16(wbuf + i * K0);
+                                const int8_t* ip = inpbaseptr + ((((zi0 + ofsZYX[i*3]) * Hi) +
+                                    yi0 + ofsZYX[i*3+1]) * Wi + xi0 + ofsZYX[i*3+2]) * C0;
+                                dwMacNEON(a00, a01, dwLoadNEON(ip, vxor), w);
+                                dwMacNEON(a10, a11, dwLoadNEON(ip + step, vxor), w);
+                                dwMacNEON(a20, a21, dwLoadNEON(ip + 2 * step, vxor), w);
+                                dwMacNEON(a30, a31, dwLoadNEON(ip + 3 * step, vxor), w);
+                                dwMacNEON(a40, a41, dwLoadNEON(ip + 4 * step, vxor), w);
+                                dwMacNEON(a50, a51, dwLoadNEON(ip + 5 * step, vxor), w);
+                                dwMacNEON(a60, a61, dwLoadNEON(ip + 6 * step, vxor), w);
+                                dwMacNEON(a70, a71, dwLoadNEON(ip + 7 * step, vxor), w);
+                            }
+                        } else {
+                            // padding is read as the input zero point
+                            for (int i = 0; i < ksize; i++) {
+                                const int16x8_t w = vld1q_s16(wbuf + i * K0);
+                                int zi = zi0 + ofsZYX[i*3], yi = yi0 + ofsZYX[i*3+1], xi = xi0 + ofsZYX[i*3+2];
+                                bool rowok = (unsigned)zi < (unsigned)Di && (unsigned)yi < (unsigned)Hi;
+                                const int8_t* rp = rowok ? inpbaseptr + ((zi * Hi) + yi) * Wi * C0 : inpbaseptr;
+                                #define DW_LD(j) (rowok && (unsigned)(xi + (j) * Sx) < (unsigned)Wi ? \
+                                    dwLoadNEON(rp + (xi + (j) * Sx) * C0, vxor) : vpad)
+                                dwMacNEON(a00, a01, DW_LD(0), w);
+                                dwMacNEON(a10, a11, DW_LD(1), w);
+                                dwMacNEON(a20, a21, DW_LD(2), w);
+                                dwMacNEON(a30, a31, DW_LD(3), w);
+                                dwMacNEON(a40, a41, DW_LD(4), w);
+                                dwMacNEON(a50, a51, DW_LD(5), w);
+                                dwMacNEON(a60, a61, DW_LD(6), w);
+                                dwMacNEON(a70, a71, DW_LD(7), w);
+                                #undef DW_LD
+                            }
+                        }
+                        #define DW_STORE_NEON(j) dwStoreNEON<INT32_OUT>(outbase + (p + j) * K0, \
+                            resbase ? resbase + (p + j) * K0 : nullptr, a##j##0, a##j##1, \
+                            m0, m1, vzp, activLUT, inputIsU8, n_g)
+                        DW_STORE_NEON(0); DW_STORE_NEON(1); DW_STORE_NEON(2); DW_STORE_NEON(3);
+                        DW_STORE_NEON(4); DW_STORE_NEON(5); DW_STORE_NEON(6); DW_STORE_NEON(7);
+                        #undef DW_STORE_NEON
+                    }
+                }
+                continue;
+            }
+#endif // CV_NEON
 
             for (int p = p_task_start; p < p_task_end; p++) {
                 int zj  = p / (H * W);

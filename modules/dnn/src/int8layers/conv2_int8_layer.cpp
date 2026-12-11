@@ -277,6 +277,7 @@ class Conv2Int8LayerImpl CV_FINAL : public Conv2Int8Layer
 public:
     Mat weights;       // repacked int8 weights in block format
     Mat weightsVNNI;   // VNNI-transposed weights (pre-computed)
+    Mat weightsDW;                 // depthwise weights packed for convInt8DepthwiseDot, made on first use
     Mat biasInt32;
     Mat biasVNNI;
     Mat biasU8;
@@ -650,6 +651,7 @@ public:
             return;
         }
         wshift.release();
+        weightsDW.release();
         Mat w8;
         shifted.reshape(1, wshape0).convertTo(w8, CV_8S);
         repackConvWeightsInt8(w8, weights, ngroups, C0);
@@ -734,8 +736,10 @@ public:
                 bV[k] = -zpVNNI * ws[k];
                 bB[k] = -zpBase * ws[k];
             }
-            convInt8Block(inp.data, nullptr, out.data, cs, weights.data, weightsVNNI.data,
-                          bB, bV, unitMultiplier.ptr<float>(), zp, 0, nullptr, isU8, true);
+            if (!convInt8DepthwiseDot(inp.data, nullptr, out.data, cs, weights.data, weightsDW, bB, bV,
+                                      unitMultiplier.ptr<float>(), zp, 0, nullptr, isU8, true))
+                convInt8Block(inp.data, nullptr, out.data, cs, weights.data, weightsVNNI.data,
+                              bB, bV, unitMultiplier.ptr<float>(), zp, 0, nullptr, isU8, true);
         } else if (isU8) {
             convIntegerScalar<uint8_t>(inp, wshift, zp, cs, out);
         } else {
@@ -745,6 +749,7 @@ public:
         if (dynamicWeights) {
             weights.release();
             weightsVNNI.release();
+            weightsDW.release();
             wshift.release();
         }
         if (outkind == _InputArray::STD_VECTOR_UMAT)
@@ -869,14 +874,17 @@ public:
             ? biasBaselineU8.ptr<int>()
             : biasInt32.ptr<int>();
 
-        convInt8Block(inp->data, resptr, out.data, useWindows ? winCs : cs,
-                      wts.data,
-                      wtsVNNI.empty() ? nullptr : wtsVNNI.data,
-                      baselineBias,
-                      effectiveBiasVNNI,
-                      outMultiplier.ptr<float>(),
-                      input_zp, output_zp,
-                      lutptr, inputIsU8, false);
+        if (!convInt8DepthwiseDot(inp->data, resptr, out.data, cs, wts.data, weightsDW, baselineBias,
+                                  effectiveBiasVNNI, outMultiplier.ptr<float>(), input_zp, output_zp,
+                                  lutptr, inputIsU8, false))
+            convInt8Block(inp->data, resptr, out.data, useWindows ? winCs : cs,
+                          wts.data,
+                          wtsVNNI.empty() ? nullptr : wtsVNNI.data,
+                          baselineBias,
+                          effectiveBiasVNNI,
+                          outMultiplier.ptr<float>(),
+                          input_zp, output_zp,
+                          lutptr, inputIsU8, false);
 
         if (outkind == _InputArray::STD_VECTOR_UMAT) {
             std::vector<UMat>& outs = output_arrs.getUMatVecRef();
