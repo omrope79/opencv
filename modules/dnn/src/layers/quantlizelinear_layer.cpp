@@ -72,15 +72,10 @@ static void quantizeLinearChunk_f32_avx2(const float* src, _OutTp* dst,
                         : _mm_packus_epi16(packed16, packed16);
         _mm_storel_epi64((__m128i*)(dst + j), packed8);
     }
-    // Same clamp as the vector loop: out of range cvRound gives INT_MIN and the zero point
-    // then overflows. A NaN fails both compares and lands on the low bound, as MAXPS does.
+    // same clamp as the vector loop; a NaN lands on the low bound, as MAXPS does
     const float flo = (float)(lo_i - zp_i), fhi = (float)(hi_i - zp_i);
-    for (; j < len; j++) {
-        float v = src[j] / scale;
-        v = v > flo ? v : flo;
-        v = v < fhi ? v : fhi;
-        dst[j] = (_OutTp)(cvRound(v) + zp_i);
-    }
+    for (; j < len; j++)
+        dst[j] = (_OutTp)quantizeClamped(src[j] / scale, flo, fhi, zp_i);
 }
 
 #endif

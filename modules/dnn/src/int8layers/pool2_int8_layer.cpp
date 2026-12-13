@@ -12,12 +12,6 @@
 namespace cv {
 namespace dnn {
 
-// output bytes per channel block, to size the parallel stripes
-static inline double planeBytes(const ConvState& cs)
-{
-    return (double)cs.outshape.total() / (cs.outshape[0] * cs.outshape[1]);
-}
-
 template <typename T>
 static void maxPoolImpl(const void* inp_, void* out_, const ConvState& cs)
 {
@@ -123,7 +117,7 @@ static void maxPoolImpl(const void* inp_, void* out_, const ConvState& cs)
                 }
             }
         }
-    }, (double)NC1 * planeBytes(cs) / (1 << 14));
+    }, (double)cs.outshape.total() / (1 << 14));  // stripes of ~16 KB of output
 }
 
 static void maxPoolInt8(const void* inp_, void* out_, const ConvState& cs, bool isU8)
