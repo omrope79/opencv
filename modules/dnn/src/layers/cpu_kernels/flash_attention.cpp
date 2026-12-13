@@ -64,6 +64,10 @@ static void flash_attn_add_mask(float* S, int rows, int n, const float* mask, co
 #if CV_NEON && CV_NEON_AARCH64
 static constexpr int64_t FLASH_ATTN_SME_MACS = 1 << 18;  // products from this size run on SME (core engine)
 
+static void flash_attn_softmax_rows(float* S, int rows, int n) {
+    CV_CPU_DISPATCH(flashAttnSoftmaxRows, (S, rows, n), CV_CPU_DISPATCH_MODES_ALL);
+}
+
 // dst = max(dst, src) for n values.
 static void maxInto(float* dst, const float* src, int n)
 {
@@ -146,41 +150,6 @@ static void addMaskTile(float* St, const float* mbh, const size_t* steps, int q0
     }
 }
 
-// p = softmax(p) for n values.
-static void softmaxRow(float* p, int n)
-{
-    float mx = -FLT_MAX;
-    int j = 0;
-#if (CV_SIMD || CV_SIMD_SCALABLE)
-    const int nl = VTraits<v_float32>::vlanes();
-    v_float32 vmx = vx_setall_f32(-FLT_MAX);
-    for (; j <= n - nl; j += nl)
-        vmx = v_max(vmx, vx_load(p + j));
-    mx = v_reduce_max(vmx);
-#endif
-    for (; j < n; j++)
-        mx = std::max(mx, p[j]);
-    float sum = 0.f;
-    j = 0;
-#if (CV_SIMD || CV_SIMD_SCALABLE)
-    const v_float32 vm = vx_setall_f32(mx);
-    v_float32 vs = vx_setzero_f32();
-    for (; j <= n - nl; j += nl)
-    {
-        const v_float32 e = v_exp(v_sub(vx_load(p + j), vm));
-        vx_store(p + j, e);
-        vs = v_add(vs, e);
-    }
-    sum = v_reduce_sum(vs);
-#endif
-    for (; j < n; j++)
-    {
-        p[j] = std::exp(p[j] - mx);
-        sum += p[j];
-    }
-    scaleRow(p, p, n, 1.f / sum);
-}
-
 // All keys in one block: K^T and V are packed once per head and shared by its query blocks,
 // and each block takes a plain softmax. False (nothing done) when the packed heads would be too big.
 static bool flashAttentionShortKV(const float* Q, const float* K, const float* V, float* out,
@@ -224,8 +193,7 @@ static bool flashAttentionShortKV(const float* Q, const float* K, const float* V
                                qn, Skv, D, scale, 0.f, CV_HAL_GEMM_SINGLE_THREAD);
             if (mask)
                 flash_attn_add_mask(S, qn, Skv, mask + b * mask_steps[0] + h * mask_steps[1], mask_steps, q0, 0);
-            for (int i = 0; i < qn; i++)
-                softmaxRow(S + (size_t)i * Skv, Skv);
+            flash_attn_softmax_rows(S, qn, Skv);
             // out[b, q0 + i, h, :] = S * V
             hal::gemm32fPacked(S, Skv * fsz, kp + kPack, out + (((size_t)b * Sq + q0) * H + h) * Dv, (size_t)H * Dv * fsz,
                                qn, Dv, Skv, 1.f, 0.f, CV_HAL_GEMM_SINGLE_THREAD);

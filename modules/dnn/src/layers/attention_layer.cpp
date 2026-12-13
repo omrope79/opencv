@@ -476,13 +476,13 @@ class AttentionLayerImpl CV_FINAL : public AttentionLayer {
         auto *K = Q + batch_size * seq_len * qkv_hidden_sizes[0];
         auto *V = K + batch_size * seq_len * qkv_hidden_sizes[1];
         float *QKV[3] = {Q, K, V}; // [B, N, S, H] per tensor
-        // Additive mask for the wide path below, as element steps over (batch, head, query, key).
-        const float* wide_mask = nullptr;
-        size_t wide_mask_steps[4] = {0, 0, 0, 0};
-        if (hasMask(inputs.size()) && flashAttentionEnabled()) {
+        // Additive mask as element steps over (batch, head, query, key), for both flash paths.
+        const float* mask = nullptr;
+        size_t mask_steps[4] = {0, 0, 0, 0};
+        if (hasMask(inputs.size())) {
             const Mat& mask_mat = maskInput(inputs);
-            getMaskSteps(mask_mat, wide_mask_steps);
-            wide_mask = mask_mat.ptr<const float>();
+            getMaskSteps(mask_mat, mask_steps);
+            mask = mask_mat.ptr<const float>();
         }
         if (!engine_wide.empty()) {
             // One GEMM over all tokens: wide[t, :] = input[t, :] * W + bias, Q|K|V side by side per token.
@@ -508,7 +508,7 @@ class AttentionLayerImpl CV_FINAL : public AttentionLayer {
             flashAttention(wide + col_ofs[0], wide + col_ofs[1], wide + col_ofs[2], outputs[0].ptr<float>(),
                            (int)batch_size, (int)num_heads, (int)seq_len, (int)seq_len,
                            (int)qkv_head_sizes[0], (int)qkv_head_sizes[2], scale,
-                           wide_mask, wide_mask ? wide_mask_steps : nullptr, false, &layout);
+                           mask, mask ? mask_steps : nullptr, false, &layout);
             return;
         }
         else {
@@ -644,13 +644,6 @@ class AttentionLayerImpl CV_FINAL : public AttentionLayer {
             }
         }
 
-        const float* mask = nullptr;
-        size_t mask_steps[4] = {0, 0, 0, 0};
-        if (hasMask(inputs.size())) {
-            const Mat& mask_mat = maskInput(inputs);
-            getMaskSteps(mask_mat, mask_steps);
-            mask = mask_mat.ptr<const float>();
-        }
         flashAttention(Q, K, V, outputs[0].ptr<float>(),
                        (int)batch_size, (int)num_heads, (int)seq_len, (int)seq_len,
                        (int)qkv_head_sizes[0], (int)qkv_head_sizes[2], scale, mask, mask_steps);
