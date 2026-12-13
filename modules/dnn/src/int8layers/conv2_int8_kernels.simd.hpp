@@ -969,7 +969,7 @@ static inline void storeInt32x8(int32_t* dst, __m256i v, int n)
 }
 #endif
 
-#if CV_NEON && defined(__aarch64__)
+#if CV_NEON && CV_NEON_AARCH64
 // One pixel's 8 channels as u8 widened to s16 (int8 input is flipped to u8 by vxor).
 static inline int16x8_t dwLoadNEON(const int8_t* ip, uint8x8_t vxor)
 {
@@ -1029,7 +1029,7 @@ static void convInt8DepthwiseNEON(const int8_t* inp, const int8_t* residual, Con
                                   const float* multiplier, int inp_zp, int out_zp, const int8_t* activLUT,
                                   bool inputIsU8)
 {
-    constexpr int C0 = 8, NG = (KS + 3) / 4;
+    static constexpr int C0 = 8, NG = (KS + 3) / 4;
     const MatShape &is = cs.inpshape, &os = cs.outshape;
     const int N = os[0], K = os.channels(), K1 = (K + C0 - 1) / C0, C1 = (is.channels() + C0 - 1) / C0;
     const int H = os[2], W = os[3], Hi = is[2], Wi = is[3];
@@ -1156,11 +1156,13 @@ bool convInt8DepthwiseDot(const void* inp_, const void* residual_, void* out_, c
                           bool inputIsU8, bool int32Out)
 {
 #if CV_NEON && defined(CV_NEON_DOT) && CV_NEON_DOT
-    const bool enabled = utils::getConfigurationParameterBool("OPENCV_DNN_INT8_DW_FAST", true);
     const int ks = cs.kshape[1], s = cs.strides[1];
-    if (!enabled || !weights_ || !cs.depthwise || cs.nspatialdims != 2 || cs.inpshape.dims != 5 ||
+    if (!weights_ || !cs.depthwise || cs.nspatialdims != 2 || cs.inpshape.dims != 5 ||
         cs.outshape.dims != 5 || cs.inpshape.back() != 8 || cs.kshape[2] != ks || cs.strides[2] != s ||
         cs.dilations[1] != 1 || cs.dilations[2] != 1 || (ks != 3 && ks != 5) || (s != 1 && s != 2))
+        return false;
+    // read on each call so tests can switch it; only for layers this kernel takes
+    if (!utils::getConfigurationParameterBool("OPENCV_DNN_INT8_DW_FAST", true))
         return false;
     const int K = cs.outshape.channels(), K1 = (K + 7) / 8;
     if (dwWeights.empty())
@@ -1197,7 +1199,7 @@ static void convInt8BlockDepthwise(const void* inp_, const void* residual_,
                                    const int8_t* activLUT,
                                    bool inputIsU8)
 {
-    constexpr int C0 = 8, K0 = 8;
+    static constexpr int C0 = 8, K0 = 8;
     constexpr int MAX_CONV_DIMS = ConvState::MAX_CONV_DIMS;
 
     const MatShape& inpshape = cs.inpshape;
@@ -1243,7 +1245,7 @@ static void convInt8BlockDepthwise(const void* inp_, const void* residual_,
     // Spatial tiling: split planeblocks into ntiles tiles so the total task count
     // is N*K1*ntiles, giving all threads work even when K is small (e.g. K=16 → K1=2).
     int nthreads = std::max(1, cv::getNumThreads());
-#if CV_NEON && defined(__aarch64__)
+#if CV_NEON && CV_NEON_AARCH64
     // ~4 tasks per thread: whole rows when there are enough of them,
     // otherwise (e.g. a 1D conv) pieces of rows, at least 8 pixels each.
     int nrows = D_ * H_;
@@ -1529,7 +1531,7 @@ static void convInt8BlockDepthwise(const void* inp_, const void* residual_,
             }
 #endif // CV_AVX2
 
-#if CV_NEON && defined(__aarch64__)
+#if CV_NEON && CV_NEON_AARCH64
             if (ksize <= 128) {
                 int n_g = g_end - g_start;
                 constexpr int SB = 8;
