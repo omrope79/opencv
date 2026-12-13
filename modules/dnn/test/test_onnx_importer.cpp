@@ -2839,12 +2839,12 @@ TEST_P(Test_ONNX_layers, Quantized_MaxPool)
 
 // Depthwise QLinearConv with 20 channels (a channel tail) on 3x3 and 5x5 kernels with strides 1 and 2,
 // no padding and an int8 input, next to the shapes the fast kernel leaves to the generic code
-// (7x7, dilation 2).
+// (7x7, dilation 2), and a one-channel conv on float input that takes window packing.
 TEST_P(Test_ONNX_layers, Quantized_Depthwise_Shapes)
 {
     for (const char* name : {"quantized_dw_conv_k3s1", "quantized_dw_conv_k3s2", "quantized_dw_conv_k5s1",
                              "quantized_dw_conv_k5s2", "quantized_dw_conv_k3s1_nopad", "quantized_dw_conv_k3s1_s8",
-                             "quantized_dw_conv_k7s1", "quantized_dw_conv_k3d2"})
+                             "quantized_dw_conv_k7s1", "quantized_dw_conv_k3d2", "quantized_dw_conv_c1_k3s2"})
     {
         SCOPED_TRACE(name);
         testONNXModels(name);

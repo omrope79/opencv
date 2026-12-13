@@ -874,7 +874,9 @@ public:
             ? biasBaselineU8.ptr<int>()
             : biasInt32.ptr<int>();
 
-        if (!convInt8DepthwiseDot(inp->data, resptr, out.data, cs, wts.data, weightsDW, baselineBias,
+        // window packing (C == K == 1 counts as depthwise too) repacks the input for winCs
+        if (useWindows ||
+            !convInt8DepthwiseDot(inp->data, resptr, out.data, cs, wts.data, weightsDW, baselineBias,
                                   effectiveBiasVNNI, outMultiplier.ptr<float>(), input_zp, output_zp,
                                   lutptr, inputIsU8, false))
             convInt8Block(inp->data, resptr, out.data, useWindows ? winCs : cs,
