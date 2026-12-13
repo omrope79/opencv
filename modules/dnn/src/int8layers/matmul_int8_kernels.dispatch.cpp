@@ -37,8 +37,7 @@ void matMulInt8PackB(const uchar* B, int nb, int K, int N, int delta, int8_t* pa
 // OPENCV_DNN_MATMUL_INT8_SME=0 turns it off.
 static bool smeInt8Enabled()
 {
-    static const bool available = sme_int8::available();
-    return available && matMulInt8PackLayout() == 0 &&
+    return sme_int8::available() && matMulInt8PackLayout() == 0 &&
            utils::getConfigurationParameterBool("OPENCV_DNN_MATMUL_INT8_SME", true);
 }
 
@@ -83,12 +82,12 @@ static void matMulInt8SME(const uchar* A, size_t lda, const int8_t* packedB, con
     const int K4 = (K + 3) / 4, Mpad = (M + 31) / 32 * 32, npanels = (N + NR - 1) / NR;
     const size_t panelSize = (size_t)K4 * 4 * NR;
 
+    // A is packed about 4 MB of rows at a time, so the scratch stays small
+    const int rows4MB = (int)(((size_t)4 << 20) / ((size_t)K4 * 4)) / BLOCK_ROWS * BLOCK_ROWS;
+    const int chunk = std::min(Mpad, std::max(BLOCK_ROWS, rows4MB));
     static thread_local std::vector<uchar> abuf;
-    abuf.resize((size_t)Mpad * K4 * 4 + 64);
+    abuf.resize((size_t)chunk * K4 * 4 + 64);
     uchar* Ap = alignPtr(abuf.data(), 64);
-    parallel_for_(Range(0, Mpad / 32), [&](const Range& g) {
-        packA32(A, lda, M, K, g.start, g.end, Ap);
-    }, (double)Mpad * K4 * 4 / (1 << 16));
 
     // the kernel writes Y itself, through these offsets
     static thread_local std::vector<size_t> rowOfs, colOfs;
@@ -101,10 +100,16 @@ static void matMulInt8SME(const uchar* A, size_t lda, const int8_t* packedB, con
     const sme_int8::Output out = {Y, rowOfs.data(), colOfs.data(), colsum, a_zp, corr, rowterm,
                                   scale, bias, M, N};
 
-    // blocks of rows keep A in the cache while all of B streams past
-    for (int r0 = 0; r0 < Mpad; r0 += BLOCK_ROWS)
-        sme_int8::gemm(r0, std::min(BLOCK_ROWS, Mpad - r0), 0, npanels, K4,
-                       Ap + (size_t)r0 * K4 * 4, aIsU8, packedB, panelSize, out);
+    for (int m0 = 0; m0 < Mpad; m0 += chunk) {
+        const int rows = std::min(chunk, Mpad - m0);
+        parallel_for_(Range(0, rows / 32), [&](const Range& g) {
+            packA32(A + (size_t)m0 * lda, lda, M - m0, K, g.start, g.end, Ap);
+        }, (double)rows * K4 * 4 / (1 << 16));
+        // blocks of rows keep A in the cache while all of B streams past
+        for (int r = 0; r < rows; r += BLOCK_ROWS)
+            sme_int8::gemm(m0 + r, std::min(BLOCK_ROWS, rows - r), 0, npanels, K4,
+                           Ap + (size_t)r * K4 * 4, aIsU8, packedB, panelSize, out);
+    }
 }
 #endif
 

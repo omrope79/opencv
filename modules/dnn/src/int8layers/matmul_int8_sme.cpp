@@ -22,8 +22,11 @@ __arm_locally_streaming static int vectorLengthImpl()
 
 bool available()
 {
-    static const bool ok = checkHardwareSupport(CPU_SME) && vectorLengthImpl() == 16;
-    return ok;
+    // checked on each call, so setUseOptimized() turns it off and on like CV_CPU_DISPATCH
+    if (!checkHardwareSupport(CPU_SME))
+        return false;
+    static const bool vl16 = vectorLengthImpl() == 16;  // fixed by the hardware
+    return vl16;
 }
 
 #define CV_SME_READ(i) svint32_t s##i = svread_hor_za32_s32_m(svundef_s32(), pt, T, r + i);
