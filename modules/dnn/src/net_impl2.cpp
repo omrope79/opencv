@@ -966,15 +966,16 @@ void Net::Impl::forwardMainGraph(InputArrayOfArrays inputs, OutputArrayOfArrays 
     dimvalues.assign(nsymdims, -1);
     layersTimings.assign(totalLayers + 1, 0.);
 
-    forwardGraph(mainGraph, inputs, outputs, true);
-
-    // The first inference grew each buffer to fit whatever landed in it; with every size known
-    // now, re-plan once by size (the way ONNX Runtime plans its arena) if that saves memory.
+    // The last inference grew each buffer to fit whatever landed in it; with its sizes known,
+    // re-plan by size (the way ONNX Runtime plans its arena) if that saves memory. Done before
+    // the run, so forward(name) can still read interior tensors from the buffers afterwards.
     if (replanBuffersBySize()) {
 #ifdef HAVE_CUDA
         cudaGraphReset();  // buffers were re-planned under the recorded graph
 #endif
     }
+
+    forwardGraph(mainGraph, inputs, outputs, true);
 
     // Feed present.* outputs back as past_key_values.* inputs for the next step (causal-lm-with-past).
     if (useKVCache && kvCacheManager.hasRoutes)

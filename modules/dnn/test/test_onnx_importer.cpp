@@ -3901,6 +3901,20 @@ TEST_P(Test_ONNX_layers, Buffer_replan_sizes)
         throw SkipTestException("the buffer plan is made by the CPU engine");
     testONNXModelsRepeatedForward("buffer_replan");
     testONNXModelsRepeatedForward("buffer_replan_sizes");
+
+    // An interior tensor read by name must survive the re-plan; q4 = x * 4.5 * 2.
+    Net net = readNetFromONNX(_tf("models/buffer_replan_sizes.onnx", required));
+    net.setPreferableBackend(backend);
+    net.setPreferableTarget(target);
+    Mat inp = blobFromNPY(_tf("data/input_buffer_replan_sizes.npy"));
+    Mat ref = inp * 4.5;
+    ref *= 2;
+    for (int i = 1; i <= 3; i++)
+    {
+        net.setInput(inp);
+        Mat out = net.forward("q4");
+        normAssert(ref, out, format("forward(q4) #%d", i).c_str(), 0, 0);
+    }
 }
 
 TEST_P(Test_ONNX_layers, OpenAI_CLIP_head)

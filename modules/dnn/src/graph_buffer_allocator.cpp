@@ -75,8 +75,8 @@ using std::string;
 
  That plan, made before any sizes are known, can add up to much more memory than is ever alive at once:
  a large tensor may land in (and grow) a buffer that only held small ones, while a large free buffer
- gets a small tensor. So after the first inference, when every temporary's shape and type have been
- recorded, replanBuffersBySize() runs the same assignment again with the sizes: a tensor now takes the
+ gets a small tensor. So before the next inference, with every temporary's shape and type recorded by
+ the last one, replanBuffersBySize() runs the same assignment again with the sizes: a tensor now takes the
  smallest free buffer that already holds it (best fit), or else the largest free one, which grows the
  least. The new plan replaces the old one only when it saves at least a quarter of the memory and 64 MB,
  since switching drops the current buffers; and it is not recomputed while the sizes stay the same.
@@ -487,7 +487,14 @@ void Net::Impl::assignBuffers()
 
 bool Net::Impl::replanBuffersBySize()
 {
-    // Every temporary's shape and type were recorded by the inference that just ran.
+    // Below 64 MB a re-plan can never pay off; this also skips nets with nothing allocated yet.
+    const size_t minSaving = (size_t)64 << 20;
+    size_t current = 0;
+    for (const Mat& b : buffers)
+        current += b.u ? b.u->size : 0;
+    if (current < minSaving)
+        return false;
+    // Every temporary's shape and type were recorded by the last inference.
     std::vector<size_t> sizes(args.size(), 0);
     for (size_t i = 0; i < args.size(); i++) {
         const ArgData& a = args[i];
@@ -497,9 +504,6 @@ bool Net::Impl::replanBuffersBySize()
     if (sizes == sizePlanChecked)
         return false;  // same sizes as last time: the plan is already settled
     sizePlanChecked = sizes;
-    size_t current = 0;
-    for (const Mat& b : buffers)
-        current += b.u ? b.u->size : 0;
 
     BufferAllocator planner(this);
     planner.argSizes = &sizes;
@@ -508,7 +512,7 @@ bool Net::Impl::replanBuffersBySize()
     // Re-planning drops the current buffers, so the next inference allocates and first-touches
     // them again: worth it only for a real saving, and models whose shapes change every run
     // (e.g. LLM decode) stay on their plan.
-    if (planned + std::max(current / 4, (size_t)64 << 20) > current)
+    if (planned + std::max(current / 4, minSaving) > current)
         return false;
     CV_LOG_INFO(NULL, cv::format("DNN: size-aware buffer plan: %.1f MB -> %.1f MB in %d buffers",
                                  current / 1048576.0, planned / 1048576.0, planner.nbufs));
