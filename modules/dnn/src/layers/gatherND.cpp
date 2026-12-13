@@ -3,7 +3,6 @@
 
 namespace cv { namespace dnn {
 
-
 class GatherNDLayerImpl CV_FINAL : public GatherNDLayer
 {
 public:
@@ -152,7 +151,7 @@ public:
                     int64_t ix = (int64_t)sliced_indices[j];
                     if (ix < 0)
                         ix += idx_dims[j];  // ONNX allows negative indices
-                    CV_DbgAssert(0 <= ix && ix < idx_dims[j]);
+                    CV_Assert(0 <= ix && ix < idx_dims[j]);
                     offset += (size_t)ix * idx_strides[j];
                 }
                 std::memcpy(out_ptr + i * inner_size, data_ptr + offset, inner_size * sizeof(dT));
