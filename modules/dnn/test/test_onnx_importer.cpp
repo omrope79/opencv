@@ -2077,7 +2077,7 @@ TEST_P(Test_ONNX_layers, LSTM_batch1)
     for (const char* name : {"lstm_batch1_hidden20", "lstm_batch1_bidirectional_hidden36", "lstm_batch1_hidden730"})
     {
         SCOPED_TRACE(name);
-        testONNXModels(name, npy, 1e-6, 1e-5, false, false);
+        testONNXModels(name, npy, 0, 0, false, false);
     }
 }
 
