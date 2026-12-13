@@ -750,7 +750,7 @@ void dynamicQuantizeRow(const float* src, uint8_t* dst, float scale, int zp, int
         quantizeLinearChunk_f32_avx2(src, dst, scale, zp, 0, 255, len);
         return;
     }
-#elif (CV_SIMD || CV_SIMD_SCALABLE)
+#elif defined(QUANTIZE_LINEAR_SIMD)
     quantizeLinearChunk_f32_simd(src, dst, scale, zp, 0, 255, len);
     return;
 #endif
