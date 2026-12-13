@@ -140,9 +140,6 @@ struct Net::Impl : public detail::NetImplBase
     std::map<int, MatShape> declaredShapes;
     std::vector<Mat> __tensors__;
     std::vector<int> bufidxs;
-    // per arg: for a TEMP arg that views another arg's memory instead of having a buffer
-    // (a Reshape of a model input or output), the arg it views; -1 otherwise
-    std::vector<int> viewSources;
     std::vector<Mat> buffers;
     std::vector<Mat> scratchBufs;
     // interior tensors kept alive for forward-to-layer
@@ -479,13 +476,6 @@ struct Net::Impl : public detail::NetImplBase
     Arg newArg(const std::string& name, ArgKind kind, bool allowEmptyName=false);
     bool isConstArg(Arg arg) const;
     Mat& argTensor(Arg arg) const;
-    bool isViewArg(Arg arg) const
-    {
-        return arg.idx > 0 && (size_t)arg.idx < viewSources.size() && viewSources[arg.idx] >= 0;
-    }
-    // points a view arg's tensor at the memory of the tensor it views, or, when that one
-    // is in block layout, leaves it to get memory of its own
-    void bindView(Arg view);
     int argType(Arg arg) const;
     void checkArg(Arg arg) const;
     void checkArgs(const std::vector<Arg>& args) const;
