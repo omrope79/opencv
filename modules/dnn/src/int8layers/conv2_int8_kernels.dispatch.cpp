@@ -102,8 +102,10 @@ static void packConvA32(const ConvState& cs, const uchar* inp, int r0, int M, in
         size_t step[32];
         bool contiguous = true;
         for (int j = 0; j < 32; j++) {
-            const int zi = pz[j] + ofs[i * 3], yi = py[j] + ofs[i * 3 + 1], xi = px[j] + ofs[i * 3 + 2];
-            if ((unsigned)zi < (unsigned)Di && (unsigned)yi < (unsigned)Hi && (unsigned)xi < (unsigned)Wi) {
+            const int zi = pz[j] + ofs[i * 3], yi = py[j] + ofs[i * 3 + 1];
+            const int xi = px[j] + ofs[i * 3 + 2];
+            if ((unsigned)zi < (unsigned)Di && (unsigned)yi < (unsigned)Hi &&
+                (unsigned)xi < (unsigned)Wi) {
                 src[j] = base[j] + (((size_t)zi * Hi + yi) * Wi + xi) * 8;
                 step[j] = iplane;
             } else {
@@ -146,10 +148,12 @@ bool convInt8SME(const void* inp, const void* residual, void* out, const ConvSta
 {
 #if defined(CV_DNN_HAVE_SME_INT8)
     static const bool available = sme_int8::available();
-    const bool enabled = available && utils::getConfigurationParameterBool("OPENCV_DNN_CONV_INT8_SME", true);
+    const bool enabled = available &&
+                         utils::getConfigurationParameterBool("OPENCV_DNN_CONV_INT8_SME", true);
     const MatShape &is = cs.inpshape, &os = cs.outshape;
     if (!enabled || cs.depthwise || cs.ngroups != 1 || !weightsVNNI || !bias ||
-        is.layout != DATA_LAYOUT_BLOCK || os.layout != DATA_LAYOUT_BLOCK || is.back() != 8 || os.back() != 8)
+        is.layout != DATA_LAYOUT_BLOCK || os.layout != DATA_LAYOUT_BLOCK ||
+        is.back() != 8 || os.back() != 8)
         return false;
     const int K = os.channels(), K1 = (K + 7) / 8, C1 = (is.channels() + 7) / 8;
     const int ksize = cs.wshape[2];
@@ -180,12 +184,13 @@ bool convInt8SME(const void* inp, const void* residual, void* out, const ConvSta
     }
     if (K % 8 != 0)
         memset(out, 0, os.total() * (int32Out ? sizeof(int) : 1));
-    const sme_int8::ConvOutput o = {out, residual, rowOfs.data(), colOfs.data(), bias, multiplier, out_zp,
-                                    activLUT, inputIsU8, int32Out, M, K};
+    const sme_int8::ConvOutput o = {out, residual, rowOfs.data(), colOfs.data(), bias, multiplier,
+                                    out_zp, activLUT, inputIsU8, int32Out, M, K};
 
     // the input is packed by all threads a few MB at a time, then the SME unit runs on one
     constexpr int BLOCK_ROWS = 256;
-    const int chunk = std::min(Mpad, std::max(BLOCK_ROWS, (int)((4 << 20) / ((size_t)K4 * 4)) / BLOCK_ROWS * BLOCK_ROWS));
+    const int rows4MB = (int)((4 << 20) / ((size_t)K4 * 4)) / BLOCK_ROWS * BLOCK_ROWS;
+    const int chunk = std::min(Mpad, std::max(BLOCK_ROWS, rows4MB));
     static thread_local std::vector<int8_t> abuf;
     abuf.resize((size_t)chunk * K4 * 4 + 64);
     int8_t* Ap = alignPtr(abuf.data(), 64);
@@ -196,16 +201,18 @@ bool convInt8SME(const void* inp, const void* residual, void* out, const ConvSta
         const int rows = std::min(chunk, Mpad - m0);
         parallel_for_(Range(0, rows / 32), [&](const Range& range) {
             for (int g = range.start; g < range.end; g++)
-                packConvA32(cs, (const uchar*)inp, m0 + g * 32, M, C1, zpword, flip, Ap + (size_t)g * K4 * 128);
+                packConvA32(cs, (const uchar*)inp, m0 + g * 32, M, C1, zpword, flip,
+                            Ap + (size_t)g * K4 * 128);
         });
         for (int r = 0; r < rows; r += BLOCK_ROWS)
-            sme_int8::conv(m0 + r, std::min(BLOCK_ROWS, rows - r), npanels, K4, Ap + (size_t)r * K4 * 4, B,
-                           panelSize, o);
+            sme_int8::conv(m0 + r, std::min(BLOCK_ROWS, rows - r), npanels, K4,
+                           Ap + (size_t)r * K4 * 4, B, panelSize, o);
     }
     return true;
 #else
     CV_UNUSED(inp); CV_UNUSED(residual); CV_UNUSED(out); CV_UNUSED(cs); CV_UNUSED(weightsVNNI);
-    CV_UNUSED(smeWeights); CV_UNUSED(bias); CV_UNUSED(multiplier); CV_UNUSED(inp_zp); CV_UNUSED(out_zp);
+    CV_UNUSED(smeWeights); CV_UNUSED(bias); CV_UNUSED(multiplier);
+    CV_UNUSED(inp_zp); CV_UNUSED(out_zp);
     CV_UNUSED(activLUT); CV_UNUSED(inputIsU8); CV_UNUSED(int32Out);
     return false;
 #endif

@@ -17,7 +17,8 @@ bool available();
 
 // Where and how the int32 sums are written: s = c - zp * colsum[n] (+ corr[n] * rowterm[r]),
 // then Y = float(s) * scale[n] + bias[n] when scale is set, else Y = s.
-// Y[r, n] is at rowOfs[r] + colOfs[n / 16] + n % 16; rows past M and columns past N are not written.
+// Y[r, n] is at rowOfs[r] + colOfs[n / 16] + n % 16; rows past M and columns past N are not
+// written.
 struct Output
 {
     void* Y;
@@ -33,12 +34,14 @@ struct Output
 };
 
 // Rows [r0, r0 + mrows) (mrows a multiple of 32) by panels [p0, p0 + npanels) of 16 columns.
-// A is packed as [mrows / 32][K4][32][4], B as the dnn int8 panels [panel][K4][16][4], panelSize bytes apart.
-void gemm(int r0, int mrows, int p0, int npanels, int K4, const uint8_t* A, bool aIsU8, const int8_t* B,
-          size_t panelSize, const Output& out);
+// A is packed as [mrows / 32][K4][32][4], B as the dnn int8 panels [panel][K4][16][4], panelSize
+// bytes apart.
+void gemm(int r0, int mrows, int p0, int npanels, int K4, const uint8_t* A, bool aIsU8,
+          const int8_t* B, size_t panelSize, const Output& out);
 
-// Int8 conv output in the block layout: s = sum + bias[n], Y[r, n] at rowOfs[r] + colOfs[n / 8] + n % 8.
-// int32 output stores s. int8 output stores round(s * scale[n] + zp (+ R[r, n] - zp)), saturated, then lut.
+// Int8 conv output in the block layout: s = sum + bias[n], Y[r, n] at rowOfs[r] + colOfs[n / 8]
+// + n % 8. int32 output stores s. int8 output stores round(s * scale[n] + zp (+ R[r, n] - zp)),
+// saturated, then lut.
 struct ConvOutput
 {
     void* Y;

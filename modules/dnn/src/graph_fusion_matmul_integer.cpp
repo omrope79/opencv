@@ -158,7 +158,8 @@ struct ModelFusionMatMulIntegerDequant
     }
 
     // a Cast2 to float that is the only reader of `a`, or -1
-    int floatCastOf(Arg a, const vector<int>& usecounts, const std::map<int, vector<int>>& consumers,
+    int floatCastOf(Arg a, const vector<int>& usecounts,
+                    const std::map<int, vector<int>>& consumers,
                     const vector<Ptr<LayerInfo>>& prog, const vector<bool>& dropped) const
     {
         int ci = soleConsumer(a, usecounts, consumers);
@@ -171,6 +172,53 @@ struct ModelFusionMatMulIntegerDequant
         vector<MatType> castOut, castInternals;
         cast->getTypes({CV_32S}, 1, 0, castOut, castInternals);
         return castOut.size() == 1 && castOut[0] == CV_32F ? ci : -1;
+    }
+
+    // Cast(float) -> Mul(scale) [-> Add(bias)] reading the int32 output `a`; MatMul and conv differ
+    // only in which scale and bias they take.
+    struct DequantTail { int ci = -1, mi = -1, last = -1; Arg scale, bias, out; };
+    template<typename ScaleOk, typename BiasOk>
+    bool matchDequantTail(Arg a, const vector<int>& usecounts,
+                          const std::map<int, vector<int>>& consumers,
+                          const vector<Ptr<LayerInfo>>& prog, const vector<bool>& dropped,
+                          ScaleOk scaleOk, BiasOk biasOk, DequantTail& t) const
+    {
+        t.ci = floatCastOf(a, usecounts, consumers, prog, dropped);
+        if (t.ci < 0)
+            return false;
+        const Arg castOut = prog[t.ci]->outputs[0];
+        t.mi = soleConsumer(castOut, usecounts, consumers);
+        if (t.mi < 0 || dropped[t.mi])
+            return false;
+        const Ptr<LayerInfo>& mul = prog[t.mi];
+        NaryEltwiseLayer* mulElt = dynamic_cast<NaryEltwiseLayer*>(mul.get());
+        if (!mulElt || mulElt->op != NaryEltwiseLayer::OPERATION::PROD ||
+            mul->inputs.size() != 2 || mul->outputs.size() != 1)
+            return false;
+        t.scale = mul->inputs[mul->inputs[0].idx == castOut.idx ? 1 : 0];
+        if (!scaleOk(t.scale))
+            return false;
+
+        // the last absorbed op, whose position comes after everything the scale needs
+        t.last = t.mi;
+        t.out = mul->outputs[0];
+        t.bias = Arg();
+        int ai = soleConsumer(t.out, usecounts, consumers);
+        if (ai >= 0 && !dropped[ai]) {
+            const Ptr<LayerInfo>& add = prog[ai];
+            NaryEltwiseLayer* addElt = dynamic_cast<NaryEltwiseLayer*>(add.get());
+            if (addElt && (addElt->op == NaryEltwiseLayer::OPERATION::ADD ||
+                           addElt->op == NaryEltwiseLayer::OPERATION::SUM) &&
+                add->inputs.size() == 2 && add->outputs.size() == 1) {
+                Arg other = add->inputs[add->inputs[0].idx == t.out.idx ? 1 : 0];
+                if (biasOk(other)) {
+                    t.bias = other;
+                    t.out = add->outputs[0];
+                    t.last = ai;
+                }
+            }
+        }
+        return true;
     }
 
     // ConvInteger -> Cast(float) -> Mul(scale) [-> Add(bias)]  =>  Conv2Int8(dequant_output)
@@ -207,52 +255,24 @@ struct ModelFusionMatMulIntegerDequant
             // the output has the rank of the weights
             const int K = netimpl->argTensor(w).size[0], rank = netimpl->argTensor(w).dims;
 
-            int ci = floatCastOf(layer->outputs[0], usecounts, consumers, prog, dropped);
-            if (ci < 0)
+            DequantTail t;
+            if (!matchDequantTail(layer->outputs[0], usecounts, consumers, prog, dropped,
+                                  [&](Arg a) { return isConvScale(a, K, rank, producer, prog); },
+                                  [&](Arg a) { return isChannelConst(a, K, rank, false); }, t))
                 continue;
-            Arg castOut = prog[ci]->outputs[0];
-            int mi = soleConsumer(castOut, usecounts, consumers);
-            if (mi < 0 || dropped[mi])
-                continue;
-            const Ptr<LayerInfo>& mul = prog[mi];
-            NaryEltwiseLayer* mulElt = dynamic_cast<NaryEltwiseLayer*>(mul.get());
-            if (!mulElt || mulElt->op != NaryEltwiseLayer::OPERATION::PROD ||
-                mul->inputs.size() != 2 || mul->outputs.size() != 1)
-                continue;
-            Arg scale = mul->inputs[mul->inputs[0].idx == castOut.idx ? 1 : 0];
-            if (!isConvScale(scale, K, rank, producer, prog))
-                continue;
-
-            int last = mi;
-            Arg out = mul->outputs[0], bias;
-            int ai = soleConsumer(out, usecounts, consumers);
-            if (ai >= 0 && !dropped[ai]) {
-                const Ptr<LayerInfo>& add = prog[ai];
-                NaryEltwiseLayer* addElt = dynamic_cast<NaryEltwiseLayer*>(add.get());
-                if (addElt && (addElt->op == NaryEltwiseLayer::OPERATION::ADD ||
-                               addElt->op == NaryEltwiseLayer::OPERATION::SUM) &&
-                    add->inputs.size() == 2 && add->outputs.size() == 1) {
-                    Arg other = add->inputs[add->inputs[0].idx == out.idx ? 1 : 0];
-                    if (isChannelConst(other, K, rank, false)) {
-                        bias = other;
-                        out = add->outputs[0];
-                        last = ai;
-                    }
-                }
-            }
 
             vector<Arg> inputs = layer->inputs;
             inputs.resize(4);   // absent zero points stay the empty Arg()
-            inputs.push_back(scale);
-            if (bias.idx > 0)
-                inputs.push_back(bias);
+            inputs.push_back(t.scale);
+            if (t.bias.idx > 0)
+                inputs.push_back(t.bias);
             layer->inputs = inputs;
-            layer->outputs[0] = out;
+            layer->outputs[0] = t.out;
             conv->dequant_output = true;
 
             // at the last absorbed op, after everything the scale needs
-            dropped[i] = dropped[ci] = dropped[mi] = dropped[last] = true;
-            emitAt[last] = (int)i;
+            dropped[i] = dropped[t.ci] = dropped[t.mi] = dropped[t.last] = true;
+            emitAt[t.last] = (int)i;
             modified = true;
         }
 
@@ -306,54 +326,23 @@ struct ModelFusionMatMulIntegerDequant
                 continue;
             const int N = Bt.size[1];
 
-            int ci = floatCastOf(layer->outputs[0], usecounts, consumers, prog, dropped);
-            if (ci < 0)
+            DequantTail t;
+            if (!matchDequantTail(layer->outputs[0], usecounts, consumers, prog, dropped,
+                                  [&](Arg a) { return isScale(a, N, producer, prog); },
+                                  [&](Arg a) { return isColumnConst(a, N, false); }, t))
                 continue;
-            const Ptr<LayerInfo>& cast = prog[ci];
-
-            int mi = soleConsumer(cast->outputs[0], usecounts, consumers);
-            if (mi < 0 || dropped[mi])
-                continue;
-            const Ptr<LayerInfo>& mul = prog[mi];
-            NaryEltwiseLayer* mulElt = dynamic_cast<NaryEltwiseLayer*>(mul.get());
-            if (!mulElt || mulElt->op != NaryEltwiseLayer::OPERATION::PROD ||
-                mul->inputs.size() != 2 || mul->outputs.size() != 1)
-                continue;
-            Arg scale = mul->inputs[mul->inputs[0].idx == cast->outputs[0].idx ? 1 : 0];
-            if (!isScale(scale, N, producer, prog))
-                continue;
-
-            // the last absorbed op, whose position comes after everything the scale needs
-            int last = mi;
-            Arg out = mul->outputs[0], bias;
-            int ai = soleConsumer(out, usecounts, consumers);
-            if (ai >= 0 && !dropped[ai]) {
-                const Ptr<LayerInfo>& add = prog[ai];
-                NaryEltwiseLayer* addElt = dynamic_cast<NaryEltwiseLayer*>(add.get());
-                if (addElt && (addElt->op == NaryEltwiseLayer::OPERATION::ADD ||
-                               addElt->op == NaryEltwiseLayer::OPERATION::SUM) &&
-                    add->inputs.size() == 2 && add->outputs.size() == 1) {
-                    Arg other = add->inputs[add->inputs[0].idx == out.idx ? 1 : 0];
-                    if (isColumnConst(other, N, false)) {
-                        bias = other;
-                        out = add->outputs[0];
-                        last = ai;
-                    }
-                }
-            }
 
             vector<Arg> inputs = layer->inputs;
             inputs.resize(4);   // absent zero points stay the empty Arg()
-            inputs.push_back(scale);
-            if (bias.idx > 0)
-                inputs.push_back(bias);
+            inputs.push_back(t.scale);
+            if (t.bias.idx > 0)
+                inputs.push_back(t.bias);
             layer->inputs = inputs;
-            layer->outputs[0] = out;
+            layer->outputs[0] = t.out;
             mm->dequant_output = true;
 
-            dropped[i] = dropped[ci] = dropped[mi] = true;
-            dropped[last] = true;
-            emitAt[last] = (int)i;
+            dropped[i] = dropped[t.ci] = dropped[t.mi] = dropped[t.last] = true;
+            emitAt[t.last] = (int)i;
             modified = true;
         }
 

@@ -305,6 +305,11 @@ static void convIntegerScalar(const Mat& inp, const Mat& wshift, int x_zp,
 }
 
 // int32 block sums -> float NCHW act(acc * scale[k] + bias[k])
+// scale and bias round apart, as in the MatMul epilogue and the unfused Mul and Add: no FMA
+#if defined(__GNUC__) && !defined(__clang__)
+#pragma GCC push_options
+#pragma GCC optimize("fp-contract=off")
+#endif
 static void dequantizeBlock(const Mat& acc, const float* scale, const float* bias,
                             ActivationFunc activ, const float* activParams, Mat& out)
 {
@@ -338,19 +343,26 @@ static void dequantizeBlock(const Mat& acc, const float* scale, const float* bia
                     v_transpose4x4(v_load(p + 4), v_load(p + 12), v_load(p + 20), v_load(p + 28),
                                    c[4], c[5], c[6], c[7]);
                     for (int k = 0; k < 8; k++)
-                        v_store(d + (size_t)k * plane + x, v_fma(v_cvt_f32(c[k]), vs[k], vb[k]));
+                        v_store(d + (size_t)k * plane + x,
+                                v_add(v_mul(v_cvt_f32(c[k]), vs[k]), vb[k]));
                 }
             }
 #endif
             for (; x < W; x++)
-                for (int k = 0; k < kn; k++)
-                    d[(size_t)k * plane + x] = (float)s[x * K0 + k] * sc[k] + b[k];
+                for (int k = 0; k < kn; k++) {
+                    // two statements: clang's default -ffp-contract=on only fuses within one
+                    const float p = (float)s[x * K0 + k] * sc[k];
+                    d[(size_t)k * plane + x] = p + b[k];
+                }
             if (activ)
                 for (int k = 0; k < kn; k++)
                     activ(d + (size_t)k * plane, d + (size_t)k * plane, W, activParams);
         }
     }, (double)out.total() / (1 << 14));
 }
+#if defined(__GNUC__) && !defined(__clang__)
+#pragma GCC pop_options
+#endif
 
 class Conv2Int8LayerImpl CV_FINAL : public Conv2Int8Layer
 {
@@ -400,13 +412,15 @@ public:
             !expr->tensorArgs.empty())
             return false;
         l->dequantActiv = expr->kernel.fn;
-        l->dequantActivParams.assign(expr->kernel.params, expr->kernel.params + expr->kernel.nparams);
+        l->dequantActivParams.assign(expr->kernel.params,
+                                     expr->kernel.params + expr->kernel.nparams);
         return true;
     }
 
     Conv2Int8LayerImpl(const LayerParams& params)
     {
-        registerFusionOpsOnce<Conv2Int8LayerImpl>({ nullptr, &Conv2Int8LayerImpl::absorbOp, false });
+        registerFusionOpsOnce<Conv2Int8LayerImpl>(
+            { nullptr, &Conv2Int8LayerImpl::absorbOp, false });
         setParamsFrom(params);
         auto_pad = getAutoPadding(params);
         ceil_mode = params.get<bool>("ceil_mode", false);
@@ -435,7 +449,8 @@ public:
 
     Conv2Int8LayerImpl(const Conv2Int8Params& p)
     {
-        registerFusionOpsOnce<Conv2Int8LayerImpl>({ nullptr, &Conv2Int8LayerImpl::absorbOp, false });
+        registerFusionOpsOnce<Conv2Int8LayerImpl>(
+            { nullptr, &Conv2Int8LayerImpl::absorbOp, false });
         name = p.name;
         type = "Conv2Int8";
         strides = p.strides;
@@ -798,7 +813,8 @@ public:
             CV_CheckType(inp.type(), inp.type() == CV_32FC1, "DNN/ConvInteger: x must be float");
             CV_Assert(inp.isContinuous());
             dynamicQuantizeParams(inp.ptr<float>(), (int64_t)inp.total(), xScale, zp);
-            quantizeInterleaveBlock(inp, quantizedInput, netimpl_->defaultC0, xScale, zp, true, true);
+            quantizeInterleaveBlock(inp, quantizedInput, netimpl_->defaultC0, xScale, zp,
+                                    true, true);
             inp = quantizedInput;
         }
         MatShape inpshape = inp.shape();
@@ -816,8 +832,8 @@ public:
             zp = isU8 ? (int)zpm.ptr<uchar>()[0] : (int)zpm.ptr<schar>()[0];
         }
 
-        bool dynamicWeights = !netimpl_->isConstArg(inputs[1]) ||
-                              (ninputs > 3 && inputs[3].idx > 0 && !netimpl_->isConstArg(inputs[3]));
+        const bool dynamicZp = ninputs > 3 && inputs[3].idx > 0 && !netimpl_->isConstArg(inputs[3]);
+        bool dynamicWeights = !netimpl_->isConstArg(inputs[1]) || dynamicZp;
         if (dynamicWeights || (weights.empty() && wshift.empty()))
             setWeightsInteger(input_arrs.getMat(1), ninputs > 3 ? input_arrs.getMat(3) : Mat(), C0);
 
@@ -869,8 +885,9 @@ public:
             }
             if (!convInt8SME(inp.data, nullptr, out.data, cs, weightsVNNI.data, weightsSME, bB,
                              unitMultiplier.ptr<float>(), zp, 0, nullptr, isU8, true) &&
-                !convInt8DepthwiseDot(inp.data, nullptr, out.data, cs, weights.data, weightsDW, bB, bV,
-                                      unitMultiplier.ptr<float>(), zp, 0, nullptr, isU8, true))
+                !convInt8DepthwiseDot(inp.data, nullptr, out.data, cs, weights.data, weightsDW,
+                                      bB, bV, unitMultiplier.ptr<float>(), zp, 0, nullptr, isU8,
+                                      true))
                 convInt8Block(inp.data, nullptr, out.data, cs, weights.data, weightsVNNI.data,
                               bB, bV, unitMultiplier.ptr<float>(), zp, 0, nullptr, isU8, true);
         } else if (isU8) {
@@ -1017,7 +1034,8 @@ public:
             packWindows(inp_ref, C0);
             inp = &windowInput;
         } else if (float_input) {
-            quantizeInterleaveBlock(inp_ref, quantizedInput, C0, input_sc, input_zp, inputIsU8, false);
+            quantizeInterleaveBlock(inp_ref, quantizedInput, C0, input_sc, input_zp, inputIsU8,
+                                    false);
             inp = &quantizedInput;
         }
         const Mat& wts = useWindows ? winWeights : weights;
@@ -1037,11 +1055,12 @@ public:
         if (!convInt8SME(inp->data, resptr, out.data, useWindows ? winCs : cs,
                          wtsVNNI.empty() ? nullptr : wtsVNNI.data,
                          useWindows ? winWeightsSME : weightsSME, baselineBias,
-                         outMultiplier.ptr<float>(), input_zp, output_zp, lutptr, inputIsU8, false) &&
+                         outMultiplier.ptr<float>(), input_zp, output_zp, lutptr, inputIsU8,
+                         false) &&
             (useWindows ||
-             !convInt8DepthwiseDot(inp->data, resptr, out.data, cs, wts.data, weightsDW, baselineBias,
-                                   effectiveBiasVNNI, outMultiplier.ptr<float>(), input_zp, output_zp,
-                                   lutptr, inputIsU8, false)))
+             !convInt8DepthwiseDot(inp->data, resptr, out.data, cs, wts.data, weightsDW,
+                                   baselineBias, effectiveBiasVNNI, outMultiplier.ptr<float>(),
+                                   input_zp, output_zp, lutptr, inputIsU8, false)))
             convInt8Block(inp->data, resptr, out.data, useWindows ? winCs : cs,
                           wts.data,
                           wtsVNNI.empty() ? nullptr : wtsVNNI.data,

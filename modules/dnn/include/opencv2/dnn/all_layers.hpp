@@ -422,7 +422,8 @@ CV__DNN_INLINE_NS_BEGIN
         bool float_input = false;
         bool int32_output = false; // ONNX ConvInteger: int32 sums, zero points are inputs
         //! ConvInteger with the Cast to float, the scale Mul and an optional bias Add folded in:
-        //! float NCHW output, input 4 is the scale (scalar or per channel), input 5 the optional bias
+        //! float NCHW output, input 4 is the scale (scalar or per channel),
+        //! input 5 the optional bias
         bool dequant_output = false;
         //! with dequant_output, the DynamicQuantizeLinear of x folded in: input 0 is float x,
         //! input 2 is unused and input 4 is the weight scale only (empty for 1)

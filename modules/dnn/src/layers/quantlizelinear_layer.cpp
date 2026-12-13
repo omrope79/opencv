@@ -845,7 +845,8 @@ public:
         uint8_t* dst = outY.ptr<uint8_t>();
         int64_t total = (int64_t)inp.total();
         if (!quantizeLinearPerTensor_f32(src, dst, y_scale, zp_i, 0, 255, total)) {
-            quantizeLinearStriped(src, dst, total, 1024, [&](const float* s, uint8_t* d, int64_t len) {
+            quantizeLinearStriped(src, dst, total, 1024,
+                                  [&](const float* s, uint8_t* d, int64_t len) {
                 for (int64_t j = 0; j < len; j++)
                     d[j] = saturate_cast<uint8_t>(cvRound(s[j] / y_scale) + zp_i);
             });

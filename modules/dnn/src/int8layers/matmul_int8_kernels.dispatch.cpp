@@ -42,12 +42,12 @@ static bool smeInt8Enabled()
            utils::getConfigurationParameterBool("OPENCV_DNN_MATMUL_INT8_SME", true);
 }
 
-// A in panels of 32 rows, [Mpad / 32][K4][32][4], k past K zero. Rows past M repeat the last row,
-// their sums are never stored.
-static void packA32(const uchar* A, size_t lda, int M, int K, int Mpad, uchar* Ap)
+// A in panels of 32 rows, [Mpad / 32][K4][32][4], k past K zero; this packs panels [g0, g1).
+// Rows past M repeat the last row, their sums are never stored.
+static void packA32(const uchar* A, size_t lda, int M, int K, int g0, int g1, uchar* Ap)
 {
     const int K4 = (K + 3) / 4, Kfull = K / 4;
-    for (int r = 0; r < Mpad; r += 4) {
+    for (int r = g0 * 32; r < g1 * 32; r += 4) {
         const uchar* src[4];
         for (int i = 0; i < 4; i++)
             src[i] = A + (size_t)std::min(r + i, M - 1) * lda;
@@ -73,10 +73,11 @@ static void packA32(const uchar* A, size_t lda, int M, int K, int Mpad, uchar* A
     }
 }
 
-// One thread: the cores share the SME unit, so more threads only add overhead.
+// A is packed by all threads; the GEMM runs on one, since the cores share the SME unit.
 static void matMulInt8SME(const uchar* A, size_t lda, const int8_t* packedB, const int* colsum,
-                          const int* corr, const int* rowterm, void* Y, const MatMulInt8OutLayout& lay,
-                          int M, int N, int K, int a_zp, bool aIsU8, const float* scale, const float* bias)
+                          const int* corr, const int* rowterm, void* Y,
+                          const MatMulInt8OutLayout& lay, int M, int N, int K, int a_zp, bool aIsU8,
+                          const float* scale, const float* bias)
 {
     constexpr int NR = MATMUL_INT8_NR, BLOCK_ROWS = 256;
     const int K4 = (K + 3) / 4, Mpad = (M + 31) / 32 * 32, npanels = (N + NR - 1) / NR;
@@ -85,7 +86,9 @@ static void matMulInt8SME(const uchar* A, size_t lda, const int8_t* packedB, con
     static thread_local std::vector<uchar> abuf;
     abuf.resize((size_t)Mpad * K4 * 4 + 64);
     uchar* Ap = alignPtr(abuf.data(), 64);
-    packA32(A, lda, M, K, Mpad, Ap);
+    parallel_for_(Range(0, Mpad / 32), [&](const Range& g) {
+        packA32(A, lda, M, K, g.start, g.end, Ap);
+    }, (double)Mpad * K4 * 4 / (1 << 16));
 
     // the kernel writes Y itself, through these offsets
     static thread_local std::vector<size_t> rowOfs, colOfs;
@@ -95,12 +98,13 @@ static void matMulInt8SME(const uchar* A, size_t lda, const int8_t* packedB, con
         rowOfs[r] = lay.rowOfs(r);
     for (int p = 0; p < npanels; p++)
         colOfs[p] = lay.colOfs(p * NR);
-    const sme_int8::Output out = {Y, rowOfs.data(), colOfs.data(), colsum, a_zp, corr, rowterm, scale, bias, M, N};
+    const sme_int8::Output out = {Y, rowOfs.data(), colOfs.data(), colsum, a_zp, corr, rowterm,
+                                  scale, bias, M, N};
 
     // blocks of rows keep A in the cache while all of B streams past
     for (int r0 = 0; r0 < Mpad; r0 += BLOCK_ROWS)
-        sme_int8::gemm(r0, std::min(BLOCK_ROWS, Mpad - r0), 0, npanels, K4, Ap + (size_t)r0 * K4 * 4, aIsU8,
-                       packedB, panelSize, out);
+        sme_int8::gemm(r0, std::min(BLOCK_ROWS, Mpad - r0), 0, npanels, K4,
+                       Ap + (size_t)r0 * K4 * 4, aIsU8, packedB, panelSize, out);
 }
 #endif
 
@@ -114,7 +118,8 @@ void matMulInt8Int32(const uchar* A, size_t lda, const int8_t* packedB, const in
     // and so do heads that split a 16-column panel
     if (M >= 8 && lay.headD % MATMUL_INT8_NR == 0 && smeInt8Enabled()) {
         CV_Assert(!scale == !bias);
-        matMulInt8SME(A, lda, packedB, colsum, corr, rowterm, Y, lay, M, N, K, a_zp, aIsU8, scale, bias);
+        matMulInt8SME(A, lda, packedB, colsum, corr, rowterm, Y, lay, M, N, K, a_zp, aIsU8,
+                      scale, bias);
         return;
     }
 #endif
