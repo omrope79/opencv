@@ -4,7 +4,6 @@
 
 #include "precomp.hpp"
 #include "net_impl.hpp"
-#include <opencv2/core/utils/logger.hpp>
 
 #include <unordered_set>
 
@@ -73,13 +72,9 @@ using std::string;
 
  The reallocation is done using Buffer.fit() function.
 
- That plan, made before any sizes are known, can add up to much more memory than is ever alive at once:
- a large tensor may land in (and grow) a buffer that only held small ones, while a large free buffer
- gets a small tensor. So before the next inference, with every temporary's shape and type recorded by
- the last one, replanBuffersBySize() runs the same assignment again with the sizes: a tensor now takes the
- smallest free buffer that already holds it (best fit), or else the largest free one, which grows the
- least. The new plan replaces the old one only when it saves at least a quarter of the memory and 64 MB,
- since switching drops the current buffers; and it is not recomputed while the sizes stay the same.
+ This plan ignores sizes, so it can need much more memory than is alive at once. Once the sizes are
+ known, replanBuffersBySize() repeats the assignment with them (best fit) for the largest size each
+ temporary has had, and switches when that saves at least a quarter of the memory and 64 MB.
  */
 
 struct BufferAllocator
@@ -90,8 +85,7 @@ struct BufferAllocator
     vector<int> buf_usecounts;
     vector<int> bufidxs;
     int nbufs = 0;
-    // Size-aware mode (after an inference has recorded every tensor's shape and type): bytes per
-    // argument, 0 where unknown, and the capacity each buffer reaches with the arguments it holds.
+    // Size-aware mode: bytes per argument and capacity per buffer.
     const vector<size_t>* argSizes = nullptr;
     vector<size_t> bufsizes;
 
@@ -128,11 +122,7 @@ struct BufferAllocator
      Use counter for the 'from_arg' buffer is incremented, correpondingly.
      */
 
-    // With the size unknown (need == 0), the most recently released buffer (cache locality).
-    // With it known, the smallest free buffer that already holds it (best fit), or else the
-    // largest free one, which grows the least; picking regardless of size lets a big tensor
-    // grow a small buffer while a big free one gets a small tensor, so the buffers add up to
-    // far more than is ever alive at once.
+    // need == 0: most recently released buffer; else best fit, or the largest free one.
     int getFreeBuffer(size_t need = 0)
     {
         int pick = -1;
@@ -156,7 +146,6 @@ struct BufferAllocator
             outidx = nbufs++;
             buf_usecounts.push_back(0);
             bufsizes.push_back(0);
-            //printf("added buf %d\n", outidx);
         } else {
             outidx = freebufs[pick];
             freebufs.erase(freebufs.begin() + pick);
@@ -243,8 +232,8 @@ struct BufferAllocator
         return strm;
     }
 
-    // Plans the buffers; with apply == false only computes the plan (bufidxs, bufsizes).
-    void assign(bool apply)
+    // Computes the plan; apply() installs it in the net.
+    void assign()
     {
         netimpl->useCounts(usecounts);
         size_t nargs = usecounts.size();
@@ -254,12 +243,12 @@ struct BufferAllocator
         buf_usecounts.clear();
         bufsizes.clear();
         assign(netimpl->mainGraph);
-        if (!apply)
-            return;
+    }
+
+    void apply()
+    {
         netimpl->bufidxs = bufidxs;
-        netimpl->buffers.resize(nbufs);
-        for (int i = 0; i < nbufs; i++)
-            netimpl->buffers[i] = Mat();
+        netimpl->buffers.assign(nbufs, Mat());
     }
 
     void assign(const Ptr<Graph>& graph)
@@ -481,43 +470,52 @@ struct BufferAllocator
 void Net::Impl::assignBuffers()
 {
     BufferAllocator buf_allocator(this);
-    buf_allocator.assign(true);
-    sizePlanChecked.clear();  // a fresh plan without sizes: let the next inference size it
+    buf_allocator.assign();
+    buf_allocator.apply();
+    tempSizeMax.clear();
+    tempSizePlanned.clear();
 }
 
 bool Net::Impl::replanBuffersBySize()
 {
-    // Below 64 MB a re-plan can never pay off; this also skips nets with nothing allocated yet.
-    const size_t minSaving = (size_t)64 << 20;
     size_t current = 0;
     for (const Mat& b : buffers)
         current += b.u ? b.u->size : 0;
-    if (current < minSaving)
+    if (current == 0)
         return false;
-    // Every temporary's shape and type were recorded by the last inference.
-    std::vector<size_t> sizes(args.size(), 0);
+
+    // Largest size per temporary, updated in place so the steady state does not allocate.
+    // Symbolic shapes (e.g. an If branch that did not run) are unknown.
+    tempSizeMax.resize(args.size(), 0);
+    tempSizePlanned.resize(args.size(), 0);
+    bool grew = false;
     for (size_t i = 0; i < args.size(); i++) {
         const ArgData& a = args[i];
-        if (a.kind == DNN_ARG_TEMP && a.type >= 0 && a.shape.dims >= 0)
-            sizes[i] = a.shape.total() * CV_ELEM_SIZE(a.type);
+        if (a.kind != DNN_ARG_TEMP || a.type < 0 || a.shape.dims < 0 || a.shape.hasSymbols())
+            continue;
+        const size_t s = a.shape.total() * CV_ELEM_SIZE(a.type);
+        if (s > tempSizeMax[i]) {
+            tempSizeMax[i] = s;
+            // Only a growth of more than a quarter re-plans, so sizes that grow on every call
+            // (KV-cache decoding) re-plan a logarithmic number of times.
+            if (s > tempSizePlanned[i] + tempSizePlanned[i] / 4)
+                grew = true;
+        }
     }
-    if (sizes == sizePlanChecked)
-        return false;  // same sizes as last time: the plan is already settled
-    sizePlanChecked = sizes;
+    if (!grew)
+        return false;
+    tempSizePlanned = tempSizeMax;
 
     BufferAllocator planner(this);
-    planner.argSizes = &sizes;
-    planner.assign(false);
+    planner.argSizes = &tempSizeMax;
+    planner.assign();
     const size_t planned = planner.plannedBytes();
-    // Re-planning drops the current buffers, so the next inference allocates and first-touches
-    // them again: worth it only for a real saving, and models whose shapes change every run
-    // (e.g. LLM decode) stay on their plan.
-    if (planned + std::max(current / 4, minSaving) > current)
+    // Re-planning drops the current buffers: only worth it for a real saving.
+    if (planned + std::max(current / 4, (size_t)64 << 20) > current)
         return false;
     CV_LOG_INFO(NULL, cv::format("DNN: size-aware buffer plan: %.1f MB -> %.1f MB in %d buffers",
                                  current / 1048576.0, planned / 1048576.0, planner.nbufs));
-    bufidxs = planner.bufidxs;
-    buffers.assign(planner.nbufs, Mat());
+    planner.apply();
     return true;
 }
 

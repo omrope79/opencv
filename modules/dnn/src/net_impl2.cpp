@@ -966,12 +966,11 @@ void Net::Impl::forwardMainGraph(InputArrayOfArrays inputs, OutputArrayOfArrays 
     dimvalues.assign(nsymdims, -1);
     layersTimings.assign(totalLayers + 1, 0.);
 
-    // The last inference grew each buffer to fit whatever landed in it; with its sizes known,
-    // re-plan by size (the way ONNX Runtime plans its arena) if that saves memory. Done before
-    // the run, so forward(name) can still read interior tensors from the buffers afterwards.
+    // Before the run: forward-to-layer reads this run's temporaries afterwards.
     if (replanBuffersBySize()) {
 #ifdef HAVE_CUDA
-        cudaGraphReset();  // buffers were re-planned under the recorded graph
+        cudaTempBuffers.clear();
+        cudaGraphReset();
 #endif
     }
 
