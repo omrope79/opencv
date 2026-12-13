@@ -484,7 +484,6 @@ class AttentionLayerImpl CV_FINAL : public AttentionLayer {
             getMaskSteps(mask_mat, wide_mask_steps);
             wide_mask = mask_mat.ptr<const float>();
         }
-        Mat qkv_heads;  // per-head copy of the wide projection, only when flash attention can't run
         if (!engine_wide.empty()) {
             // One GEMM over all tokens: wide[t, :] = input[t, :] * W + bias, Q|K|V side by side per token.
             const auto &bias = blobs.empty() ? inputs[2] : blobs.back();
@@ -501,35 +500,16 @@ class AttentionLayerImpl CV_FINAL : public AttentionLayer {
 
             const size_t S = seq_len, W = hidden_size;
             const size_t col_ofs[3] = {0, qkv_hidden_sizes[0], qkv_hidden_sizes[0] + qkv_hidden_sizes[1]};
-            if (useFlashAttention(inputs.size(), (int)batch_size, (int)seq_len, (int)qkv_head_sizes[2])) {
-                // Head h of Q is columns [h*D, (h+1)*D) of the Q range; a row step is the full width.
-                const FlashAttentionLayout layout{
-                    S * W, qkv_head_sizes[0], W,
-                    S * W, qkv_head_sizes[1], W,
-                    S * W, qkv_head_sizes[2], W };
-                flashAttention(wide + col_ofs[0], wide + col_ofs[1], wide + col_ofs[2], outputs[0].ptr<float>(),
-                               (int)batch_size, (int)num_heads, (int)seq_len, (int)seq_len,
-                               (int)qkv_head_sizes[0], (int)qkv_head_sizes[2], scale,
-                               wide_mask, wide_mask ? wide_mask_steps : nullptr, false, &layout);
-                return;
-            }
-            // Dense fallback: reshuffle to the [B, H, S, D] per-tensor layout it reads.
-            qkv_heads.create(1, (int)(batch_size * seq_len * hidden_size), CV_32F);
-            Q = qkv_heads.ptr<float>();
-            K = Q + batch_size * seq_len * qkv_hidden_sizes[0];
-            V = K + batch_size * seq_len * qkv_hidden_sizes[1];
-            float *dst[3] = {Q, K, V};
-            const size_t loops = 3 * batch_size * num_heads;
-            parallel_for_(Range(0, (int)loops), [&](const Range &r) {
-                for (int i = r.start; i < r.end; i++) {
-                    const size_t q = i % 3, bh = i / 3, b = bh / num_heads, h = bh % num_heads;
-                    const size_t D = qkv_head_sizes[q];
-                    const float *s = wide + b * S * W + col_ofs[q] + h * D;
-                    float *d = dst[q] + bh * S * D;
-                    for (size_t t = 0; t < S; t++)
-                        std::memcpy(d + t * D, s + t * W, D * sizeof(float));
-                }
-            });
+            // Head h of Q is columns [h*D, (h+1)*D) of the Q range; a row step is the full width.
+            const FlashAttentionLayout layout{
+                S * W, qkv_head_sizes[0], W,
+                S * W, qkv_head_sizes[1], W,
+                S * W, qkv_head_sizes[2], W };
+            flashAttention(wide + col_ofs[0], wide + col_ofs[1], wide + col_ofs[2], outputs[0].ptr<float>(),
+                           (int)batch_size, (int)num_heads, (int)seq_len, (int)seq_len,
+                           (int)qkv_head_sizes[0], (int)qkv_head_sizes[2], scale,
+                           wide_mask, wide_mask ? wide_mask_steps : nullptr, false, &layout);
+            return;
         }
         else {
             const auto &input = inputs[0];
@@ -732,14 +712,6 @@ class AttentionLayerImpl CV_FINAL : public AttentionLayer {
         steps[1] = (dim_h == 1) ? 0 : (size_t)dim_q * dim_k;
         steps[2] = (dim_q == 1) ? 0 : (size_t)dim_k;
         steps[3] = (dim_k == 1) ? 0 : 1;
-    }
-
-    // The Arm flash kernel takes the mask per score tile; MLAS flash attention has no mask input.
-    bool useFlashAttention(size_t inputCount, int batch, int sequence, int valueHeadSize) const
-    {
-        const bool flash = flashAttentionEnabled() || (mlasAvailable() && !hasMask(inputCount));
-        return flash && batch > 0 && num_heads > 0 &&
-               sequence > 0 && qkv_head_sizes[0] > 0 && valueHeadSize > 0;
     }
 
     // One packed [input_hidden, Q|K|V] weight and one GEMM for all heads, read in place by the Arm flash
