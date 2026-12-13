@@ -804,8 +804,6 @@ TEST(Fusion, AttentionQKVGroupingBatchMerge)
     checkAttentionQKVGrouping("attention_qkv_grouping_batch_merge");
 }
 
-// timm export: Q, K, V split off the [3, ...] QKV tensor by Split + Squeeze, Q scaled by a constant
-// or Q and K^T by scaled_dot_product_attention's runtime head_dim^-0.25.
 // x * 0.5 * (1 + tanh(sqrt(2/pi) * (x + 0.044715 * Pow(x, 3)))) after a Gemm folds into the Gemm
 TEST(Fusion, GeluPowTanhFoldsIntoGemm)
 {
@@ -820,6 +818,8 @@ TEST(Fusion, GeluPowTanhFoldsIntoGemm)
     normAssert(blobFromNPY(findDataFile("dnn/onnx/data/output_" + name + ".npy")), out, "", 1e-6, 1e-5);
 }
 
+// timm export: Q, K, V split off the [3, ...] QKV tensor by Split + Squeeze, Q scaled by a constant
+// or Q and K^T by scaled_dot_product_attention's runtime head_dim^-0.25.
 TEST(Fusion, AttentionSplitSqueeze)
 {
     checkAttentionQKVGrouping("attention_split_squeeze");
