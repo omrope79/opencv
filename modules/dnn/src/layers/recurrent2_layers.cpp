@@ -659,9 +659,9 @@ class LSTM2LayerImpl CV_FINAL : public LSTM2Layer
                     packPanels16(weightBlobs[1].rowRange(d * N, (d + 1) * N), numHidden, panelWh[d]);
             }
             // Split each direction across threads at every step only when a step is large enough
-            // (>= 2M multiply-adds) to pay for one parallel_for_ per step.
+            // (>= 1M multiply-adds) to pay for one parallel_for_ per step.
             int chunksPerDir = 1;
-            if (fastGates && batchSize == 1 && (int64)4 * numHidden * weightBlobs[1].cols >= (1 << 21))
+            if (fastGates && batchSize == 1 && (int64)4 * numHidden * weightBlobs[1].cols >= (1 << 20))
                 chunksPerDir = std::min(numHidden / 64, std::max(1, std::min(getNumThreads(), 8) / numDirs));
             if (chunksPerDir >= 2)
                 forwardStepParallel(numDirs, chunksPerDir, gatesAll, h0All, c0All, hOutAll, cOut);

@@ -2069,7 +2069,7 @@ TEST_P(Test_ONNX_layers, LSTM_layout_batch)
 }
 
 // Batch-1 LSTM: hidden 20 with initial states, bidirectional hidden 36, and hidden 730,
-// whose step is split across threads (4*H*H >= 2^21) with a partial last panel.
+// whose step is split across threads (4*H*H >= 2^20) with a partial last panel.
 TEST_P(Test_ONNX_layers, LSTM_batch1)
 {
     if (backend == DNN_BACKEND_CUDA)
