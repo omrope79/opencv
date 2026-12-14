@@ -589,6 +589,7 @@ struct Net::Impl : public detail::NetImplBase
     void fuseInputScalars();
     // absorb a last-two-dims Transpose into the consuming MatMul
     void fuseTransposeMatMul();
+    void fuseMatMulIntegerDequant();
     // replace constant sub-expressions with their results
 
     // widen FP16/BF16 constants to execution precision while the engine lacks half kernels
