@@ -869,6 +869,80 @@ private:
     int mul2, mul3, add1, mul5;
 };
 
+// Scalar constant on either input of a binary node (initializer or Constant node).
+static bool getBinaryScalarConstant(const Ptr<ImportGraphWrapper>& net, int node_id, float& value)
+{
+    auto onnx_net = net.dynamicCast<ONNXGraphWrapper>();
+    const Ptr<ImportNodeWrapper> node = net->getNode(node_id);
+    for (int i = 0; i < 2; i++)
+    {
+        Mat m;
+        int initializer_id = onnx_net->getInputInitializerId(node_id, i);
+        if (initializer_id != -1)
+            m = onnx_net->getMatFromInitializer(initializer_id);
+        else
+        {
+            int id = Subgraph::getInputNodeId(net, node, i);
+            if (id < 0 || net->getNode(id)->getType() != "Constant")
+                continue;
+            opencv_onnx::NodeProto* c = net->getNode(id).dynamicCast<ONNXNodeWrapper>()->node;
+            if (c->attribute_size() < 1 || !c->attribute(0).has_t())
+                continue;
+            m = getMatFromTensor(c->attribute(0).t(), false, onnx_net->basePath);
+        }
+        if (m.total() == 1)
+        {
+            Mat f;
+            m.convertTo(f, CV_32F);
+            value = f.at<float>(0);
+            return true;
+        }
+    }
+    return false;
+}
+
+/*  GeluApproximation written with Pow, as Hugging Face gelu_new exports it (GPT-2, ALBERT):
+        0.5*x * (1 + Tanh(sqrt(2/pi) * (x + 0.044715 * Pow(x, 3))))
+*/
+class GeluApproximationPowSubGraph : public Subgraph
+{
+public:
+    GeluApproximationPowSubGraph()
+    {
+        int input = addNodeToMatch("");
+        half = addNodeToMatch("Mul", input, addNodeToMatch(""));
+        pow = addNodeToMatch("Pow", input, addNodeToMatch(""));
+        coef = addNodeToMatch("Mul", pow, addNodeToMatch(""));
+        int add0 = addNodeToMatch("Add", input, coef);
+        scale = addNodeToMatch("Mul", add0, addNodeToMatch(""));
+        int tanh = addNodeToMatch("Tanh", scale);
+        one = addNodeToMatch("Add", tanh, addNodeToMatch(""));
+        addNodeToMatch("Mul", half, one);
+
+        setFusedNode("GeluApproximation", input);
+    }
+
+    virtual bool match(const Ptr<ImportGraphWrapper>& net, int nodeId,
+                       std::vector<int>& matchedNodesIds) CV_OVERRIDE
+    {
+        if (!Subgraph::match(net, nodeId, matchedNodesIds))
+            return false;
+        float v = 0.f;
+        Mat e = extractConstant(net, matchedNodesIds[pow], 1);
+        if (e.total() != 1)
+            return false;
+        e.convertTo(e, CV_32F);
+        return std::fabs(e.at<float>(0) - 3.f) < 1e-6f &&
+               getBinaryScalarConstant(net, matchedNodesIds[half], v) && std::fabs(v - 0.5f) < 1e-6f &&
+               getBinaryScalarConstant(net, matchedNodesIds[coef], v) && std::fabs(v - 0.044715f) < 1e-6f &&
+               getBinaryScalarConstant(net, matchedNodesIds[scale], v) && std::fabs(v - 0.7978846f) < 1e-6f &&
+               getBinaryScalarConstant(net, matchedNodesIds[one], v) && std::fabs(v - 1.f) < 1e-6f;
+    }
+
+private:
+    int half, pow, coef, scale, one;
+};
+
 /*  Fusion for LayerNormalization.
 
     Graph before fusion
@@ -1850,6 +1924,7 @@ void simplifySubgraphs(opencv_onnx::GraphProto& net, const std::string& basePath
     subgraphs.push_back(makePtr<AdjustSliceAllOptionalInputsSubgraph>(4));
     subgraphs.push_back(makePtr<GeluSubGraph>());
     subgraphs.push_back(makePtr<GeluApproximationSubGraph>());
+    subgraphs.push_back(makePtr<GeluApproximationPowSubGraph>());
     subgraphs.push_back(makePtr<LayerNormSubGraph>());
     subgraphs.push_back(makePtr<UpsampleSubgraph>());
     subgraphs.push_back(makePtr<ResizeSubgraph1>());

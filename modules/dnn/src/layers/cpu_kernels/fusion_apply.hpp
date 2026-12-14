@@ -189,8 +189,11 @@ inline void PreparedFusion::run(Mat& Y) const
 
     if (activationFn) {
         const float* pr = activationParams.empty() ? nullptr : activationParams.data();
-        parallel_for_(Range(0, (int)n), [&](const Range& r) {
-            activationFn(p + r.start, p + r.start, (size_t)(r.end - r.start), pr);
+        // Cut on whole blocks: a scalar tail inside the tensor would make the result depend on the thread count.
+        const size_t BLOCK = 64;
+        parallel_for_(Range(0, (int)((n + BLOCK - 1) / BLOCK)), [&](const Range& r) {
+            const size_t start = (size_t)r.start * BLOCK, end = std::min(n, (size_t)r.end * BLOCK);
+            activationFn(p + start, p + start, end - start, pr);
         }, nthreads);
         return;
     }

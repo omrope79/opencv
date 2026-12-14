@@ -140,17 +140,23 @@ struct ModelFusionAttention
     bool isRuntimeQKScaleChain(const vector<Ptr<LayerInfo>>& prog, Arg arg,
                                 std::set<int>& chain_ops) const
     {
+        // A leading "?" marks a step some exporters leave out.
         const std::vector<std::string> expected = {
-            "Sqrt", "Cast2", "NaryEltwise" /*Div*/, "Sqrt",
-            "Cast2", "Slice2", "Shape"
+            "Sqrt", "?Cast2", "NaryEltwise" /*Div*/, "Sqrt",
+            "?Cast2", "Slice2", "Shape"
         };
         Arg cur = arg;
-        for (const std::string& want : expected) {
+        for (std::string want : expected) {
             auto it = producer_.find(cur.idx);
             if (it == producer_.end()) return false;
             int idx = it->second;
             if (idx < 0 || idx >= (int)prog.size() || !prog[idx]) return false;
             const Ptr<LayerInfo>& l = prog[idx];
+            if (want[0] == '?') {
+                want = want.substr(1);
+                if (l->type != want)
+                    continue;
+            }
             if (want == "NaryEltwise") {
                 NaryEltwiseLayer* elt = dynamic_cast<NaryEltwiseLayer*>(l.get());
                 if (!elt || elt->op != NaryEltwiseLayer::OPERATION::DIV) return false;
@@ -467,8 +473,85 @@ struct ModelFusionAttention
         return transpose_idx;
     }
 
-    // Combined-QKV attention: QKV proj -> Reshape ->
-    // Transpose -> 3 Gathers -> QK^T -> Softmax(no mask) -> *V.
+    // True if `a` is a constant holding exactly `want` (int32 or int64).
+    bool constInts(Arg a, const vector<int>& want) const
+    {
+        if (!netimpl->isConstArg(a)) return false;
+        Mat t = netimpl->argTensor(a);
+        if (t.total() != want.size() || (t.type() != CV_64S && t.type() != CV_32S)) return false;
+        for (size_t i = 0; i < want.size(); i++)
+            if ((t.type() == CV_64S ? (int)t.at<int64_t>((int)i) : t.at<int32_t>((int)i)) != want[i])
+                return false;
+        return true;
+    }
+
+    // Q, K and V taken from the [3, ...] QKV tensor, either by 3 Gathers on axis 0 or by
+    // Split(axis 0, 1 each) + Squeeze(axis 0). The ops doing it are added to `ops`.
+    bool splitQKV(const vector<Ptr<LayerInfo>>& prog, Arg qkv, Arg (&out)[3], std::set<int>& ops) const
+    {
+        auto cit = consumers_.find(qkv.idx);
+        if (cit == consumers_.end()) return false;
+        const vector<int>& cons = cit->second;
+        int found[3] = { -1, -1, -1 };
+        if (cons.size() == 3) {
+            for (int c : cons) {
+                if (c < 0 || c >= (int)prog.size() || !prog[c]) return false;
+                Gather2Layer* g = dynamic_cast<Gather2Layer*>(prog[c].get());
+                int v = -1;
+                if (!g || g->axis != 0 || prog[c]->inputs.size() < 2 ||
+                    !readConstScalar(prog[c]->inputs[1], v) || v < 0 || v > 2 || found[v] >= 0)
+                    return false;
+                found[v] = c;
+            }
+        } else if (cons.size() == 1 && prog[cons[0]]) {
+            const int sp = cons[0];
+            Split2Layer* split = dynamic_cast<Split2Layer*>(prog[sp].get());
+            if (!split || split->axis != 0 || prog[sp]->outputs.size() != 3) return false;
+            const vector<int> ones = {1, 1, 1};
+            if (prog[sp]->inputs.size() >= 2 ? !constInts(prog[sp]->inputs[1], ones)
+                                             : !(split->split.empty() || split->split == ones))
+                return false;
+            for (int i = 0; i < 3; i++) {
+                const int q = singleConsumer(prog[sp]->outputs[i]);
+                SqueezeLayer* sq = q >= 0 && prog[q] ? dynamic_cast<SqueezeLayer*>(prog[q].get()) : nullptr;
+                if (!sq) return false;
+                const bool axis0 = prog[q]->inputs.size() >= 2 ? constInts(prog[q]->inputs[1], {0})
+                                                               : sq->axes == vector<int>{0};
+                if (!axis0) return false;
+                found[i] = q;
+            }
+            ops.insert(sp);
+        } else {
+            return false;
+        }
+        for (int i = 0; i < 3; i++) {
+            ops.insert(found[i]);
+            out[i] = prog[found[i]]->outputs[0];
+        }
+        return true;
+    }
+
+    // Adds the scale-chain ops whose every consumer is already being removed. The chain is
+    // shared by the Q and K sides, so it goes as a unit.
+    void addUnusedChainOps(const vector<Ptr<LayerInfo>>& prog, const std::set<int>& chain,
+                           std::set<int>& to_remove) const
+    {
+        for (int op_idx : chain) {
+            if (op_idx < 0 || op_idx >= (int)prog.size() || !prog[op_idx]) continue;
+            bool unused = true;
+            for (Arg out : prog[op_idx]->outputs) {
+                auto cit = consumers_.find(out.idx);
+                if (cit == consumers_.end()) continue;
+                for (int c : cit->second)
+                    if (!to_remove.count(c) && !chain.count(c)) { unused = false; break; }
+                if (!unused) break;
+            }
+            if (unused) to_remove.insert(op_idx);
+        }
+    }
+
+    // Combined-QKV attention: QKV proj -> Reshape -> Transpose -> 3 Gathers or Split+Squeeze ->
+    // [scale] -> QK^T -> Softmax(no mask) -> *V.
     bool tryFuseCombinedQKV(const vector<Ptr<LayerInfo>>& prog, int qkv_matmul_idx,
                             std::set<int>& removed_ops,
                             vector<std::pair<int, Ptr<LayerInfo>>>& replacements)
@@ -559,44 +642,46 @@ struct ModelFusionAttention
         if (!tr || tr->perm.size() != 5 || tr->perm[0] != 2) return false;
 
         Arg tr_out = prog[transpose_idx]->outputs[0];
-        auto cit = consumers_.find(tr_out.idx);
-        if (cit == consumers_.end() || cit->second.size() != 3) return false;
+        Arg qkv_out[3];
+        std::set<int> split_ops;
+        if (!splitQKV(prog, tr_out, qkv_out, split_ops)) return false;
+        const Arg q_out = qkv_out[0], k_out = qkv_out[1], v_out = qkv_out[2];
 
-        int gather_for_idx[3] = { -1, -1, -1 };  // [Q,K,V] = [0,1,2]
-        for (int c : cit->second) {
-            if (c < 0 || c >= (int)prog.size() || !prog[c]) return false;
-            Gather2Layer* g = dynamic_cast<Gather2Layer*>(prog[c].get());
-            if (!g || g->axis != 0 || prog[c]->inputs.size() < 2) return false;
-            Arg idx_arg = prog[c]->inputs[1];
-            if (!netimpl->isConstArg(idx_arg)) return false;
-            Mat t = netimpl->argTensor(idx_arg);
-            if (t.total() != 1) return false;
-            int v;
-            if      (t.type() == CV_64S) v = (int)t.at<int64_t>(0);
-            else if (t.type() == CV_32S) v = (int)t.at<int32_t>(0);
-            else return false;
-            if (v < 0 || v > 2 || gather_for_idx[v] != -1) return false;
-            gather_for_idx[v] = c;
-        }
-        const int q_gather = gather_for_idx[0];
-        const int k_gather = gather_for_idx[1];
-        const int v_gather = gather_for_idx[2];
-        if (q_gather < 0 || k_gather < 0 || v_gather < 0) return false;
+        // Q (and optionally K^T) scaled by a constant, or both by the runtime head_dim^-0.25 chain.
+        std::set<int> scale_chain_ops;
+        bool runtime_scale = false;
+        auto scaleOf = [&](int idx, Arg x, float& v) {
+            if (isScalarMul(prog, idx, &v)) return !runtime_scale;
+            NaryEltwiseLayer* e = idx >= 0 && prog[idx] ? dynamic_cast<NaryEltwiseLayer*>(prog[idx].get()) : nullptr;
+            if (!e || e->op != NaryEltwiseLayer::OPERATION::PROD || prog[idx]->inputs.size() != 2) return false;
+            const auto& in = prog[idx]->inputs;
+            const Arg other = in[0].idx == x.idx ? in[1] : in[1].idx == x.idx ? in[0] : Arg();
+            if (other.empty() || !isRuntimeQKScaleChain(prog, other, scale_chain_ops)) return false;
+            runtime_scale = true;
+            return true;
+        };
+        auto isElt = [](LayerInfo* L) { return dynamic_cast<NaryEltwiseLayer*>(L) != nullptr; };
 
-        Arg q_out = prog[q_gather]->outputs[0];
-        Arg k_out = prog[k_gather]->outputs[0];
-        Arg v_out = prog[v_gather]->outputs[0];
-
-        int q_mul_idx = singleConsumer(q_out);
-        float q_scale = 1.f;
-        if (!isScalarMul(prog, q_mul_idx, &q_scale)) return false;
-        if (q_scale == 0.f) return false;
+        int q_mul_idx = findMatchingConsumer(prog, q_out, isElt, &extra_ops);
+        float q_scale = 1.f, k_scale = 1.f;
+        if (!scaleOf(q_mul_idx, q_out, q_scale) || q_scale == 0.f) return false;
         int qk_matmul_idx = singleConsumer(prog[q_mul_idx]->outputs[0]);
         if (!isMatMul(prog, qk_matmul_idx)) return false;
 
         int k_trans_idx = singleConsumer(k_out);
         if (!isTranspose(prog, k_trans_idx)) return false;
         Arg k_trans_out = prog[k_trans_idx]->outputs[0];
+        int k_mul_idx = singleConsumer(k_trans_out);
+        if (k_mul_idx != qk_matmul_idx) {
+            const bool q_runtime = runtime_scale;
+            if (!scaleOf(k_mul_idx, k_trans_out, k_scale) || runtime_scale != q_runtime || k_scale == 0.f)
+                return false;
+            k_trans_out = prog[k_mul_idx]->outputs[0];
+        } else if (runtime_scale) {
+            return false;  // the runtime chain scales both sides
+        } else {
+            k_mul_idx = -1;
+        }
         bool k_connected = false;
         for (Arg in : prog[qk_matmul_idx]->inputs)
             if (in.idx == k_trans_out.idx) { k_connected = true; break; }
@@ -630,9 +715,8 @@ struct ModelFusionAttention
         Mat bias_qkv = has_bias ? bias_mat.reshape(1, 1, &total_hidden).clone()
                                 : Mat(1, &total_hidden, CV_32F, Scalar(0));
 
-        // Attention `scale` is the pre-softmax divisor; Q was multiplied by
-        // q_scale, so scale = 1/q_scale.
-        const float param_scale = 1.0f / q_scale;
+        // Attention `scale` is the pre-softmax divisor; the runtime chain put head_dim^-0.25 on Q and K.
+        const float param_scale = runtime_scale ? std::sqrt((float)head_dim) : 1.0f / (q_scale * k_scale);
 
         LayerParams attn_params;
         attn_params.name = prog[qkv_matmul_idx]->name + "_fused_attention";
@@ -656,13 +740,15 @@ struct ModelFusionAttention
 
         std::set<int> to_remove = {
             qkv_matmul_idx, reshape_idx, transpose_idx,
-            q_gather, k_gather, v_gather,
             q_mul_idx, k_trans_idx,
             qk_matmul_idx, softmax_idx,
             av_matmul_idx, out_trans_idx, out_reshape_idx
         };
         if (add_idx >= 0) to_remove.insert(add_idx);
+        if (k_mul_idx >= 0) to_remove.insert(k_mul_idx);
+        for (int op : split_ops) to_remove.insert(op);
         for (int op : extra_ops) to_remove.insert(op);
+        addUnusedChainOps(prog, scale_chain_ops, to_remove);
 
         (void)input_hidden;  // input_hidden currently unused; kept for symmetry with existing path.
 
@@ -1294,22 +1380,7 @@ struct ModelFusionAttention
                     if (qk_add_idx >= 0) to_remove.insert(qk_add_idx);
                     for (int op : extra_ops) to_remove.insert(op);
 
-                    // Drop chain ops (Sqrt/Cast/Div/Slice/Shape) only if every consumer is also being removed — by this fusion or another chain op already in the set; the upstream is shared between Q and K branches so the chain is treated as a unit.
-                    for (int op_idx : qk_scale_chain_ops) {
-                        if (op_idx < 0 || op_idx >= (int)prog.size() || !prog[op_idx]) continue;
-                        bool all_consumers_removed = true;
-                        for (Arg out : prog[op_idx]->outputs) {
-                            auto cit = consumers_.find(out.idx);
-                            if (cit == consumers_.end()) continue;
-                            for (int c : cit->second) {
-                                if (to_remove.count(c) || qk_scale_chain_ops.count(c)) continue;
-                                all_consumers_removed = false;
-                                break;
-                            }
-                            if (!all_consumers_removed) break;
-                        }
-                        if (all_consumers_removed) to_remove.insert(op_idx);
-                    }
+                    addUnusedChainOps(prog, qk_scale_chain_ops, to_remove);
 
                     std::set<int> attn_out_args;
                     for (const Arg& o : attn_layer->outputs) attn_out_args.insert(o.idx);

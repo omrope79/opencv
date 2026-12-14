@@ -13,6 +13,7 @@ namespace cv { namespace dnn {
 CV_CPU_OPTIMIZATION_NAMESPACE_BEGIN
 
 void flashAttnSoftmaxBlock(float* S, int rows, int n, float* O, int Dv, float* m, float* l, bool first);
+void flashAttnSoftmaxRows(float* S, int rows, int n);
 
 CV_CPU_OPTIMIZATION_NAMESPACE_END
 }}  // namespace cv::dnn
@@ -84,6 +85,15 @@ void flashAttnSoftmaxBlock(float* S, int rows, int n, float* O, int Dv, float* m
             l[i] = rowsum;
         }
         m[i] = mnew;
+    }
+}
+
+// Softmax of each of the rows, n values each.
+void flashAttnSoftmaxRows(float* S, int rows, int n) {
+    for (int i = 0; i < rows; i++) {
+        float* s = S + (size_t)i * n;
+        const float mx = std::max(-FLT_MAX, flash_attn_row_max(s, n));
+        flash_attn_scale_row(s, n, 1.f / flash_attn_exp_sum(s, n, mx));
     }
 }
 

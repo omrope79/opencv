@@ -349,6 +349,13 @@ class AttentionLayerImpl CV_FINAL : public AttentionLayer {
         qkv_head_sizes[2] = static_cast<size_t>(qkv_hidden_sizes[2] / num_heads);
 
         const auto *weight_data = weight.ptr<const float>();
+        if (wideQKV()) {
+            // The whole [input_hidden, Q|K|V] weight as one slice: one GEMM for every head.
+            engine_wide.pack(weight_data, hidden_size * sizeof(float), (int)hidden_size, (int)input_hidden_size, false);
+            for (int q = 0; q < 3; q++)
+                engine_weight[q].release();
+            return;
+        }
         const size_t col_ofs[3] = {0, qkv_hidden_sizes[0], qkv_hidden_sizes[0] + qkv_hidden_sizes[1]};
         if (gemmEngineEnabled()) {
             // Engine packs: one slice per head, heads are column blocks of the weight.
@@ -399,7 +406,8 @@ class AttentionLayerImpl CV_FINAL : public AttentionLayer {
     }
 
     bool qkvPacked() const {
-        return !packed_weight.empty() || !packed_qkv_mlas.empty() || !engine_weight[0].empty();
+        return !packed_weight.empty() || !packed_qkv_mlas.empty() || !engine_weight[0].empty() ||
+               !engine_wide.empty();
     }
 
     // Dynamic weights (blobs empty) aren't available yet; forward() packs those.
@@ -468,7 +476,42 @@ class AttentionLayerImpl CV_FINAL : public AttentionLayer {
         auto *K = Q + batch_size * seq_len * qkv_hidden_sizes[0];
         auto *V = K + batch_size * seq_len * qkv_hidden_sizes[1];
         float *QKV[3] = {Q, K, V}; // [B, N, S, H] per tensor
-        {
+        // Additive mask as element steps over (batch, head, query, key), for both flash paths.
+        const float* mask = nullptr;
+        size_t mask_steps[4] = {0, 0, 0, 0};
+        if (hasMask(inputs.size())) {
+            const Mat& mask_mat = maskInput(inputs);
+            getMaskSteps(mask_mat, mask_steps);
+            mask = mask_mat.ptr<const float>();
+        }
+        if (!engine_wide.empty()) {
+            // One GEMM over all tokens: wide[t, :] = input[t, :] * W + bias, Q|K|V side by side per token.
+            const auto &bias = blobs.empty() ? inputs[2] : blobs.back();
+            const float *bias_data = bias.ptr<const float>();
+            const float *input_data = inputs[0].ptr<const float>();
+            const int tokens = (int)(batch_size * seq_len);
+            float *wide = gemm_buffer.ptr<float>();
+            parallel_for_(Range(0, tokens), [&](const Range &r) {
+                for (int t = r.start; t < r.end; t++)
+                    std::memcpy(wide + (size_t)t * hidden_size, bias_data, hidden_size * sizeof(float));
+            }, tokens * (double)hidden_size * (1 / 65536.0));
+            engine_wide.gemm(0, input_data, input_hidden_size * sizeof(float), false,
+                             wide, hidden_size * sizeof(float), tokens, 1.f, 1.f, true);
+
+            const size_t S = seq_len, W = hidden_size;
+            const size_t col_ofs[3] = {0, qkv_hidden_sizes[0], qkv_hidden_sizes[0] + qkv_hidden_sizes[1]};
+            // Head h of Q is columns [h*D, (h+1)*D) of the Q range; a row step is the full width.
+            const FlashAttentionLayout layout{
+                S * W, qkv_head_sizes[0], W,
+                S * W, qkv_head_sizes[1], W,
+                S * W, qkv_head_sizes[2], W };
+            flashAttention(wide + col_ofs[0], wide + col_ofs[1], wide + col_ofs[2], outputs[0].ptr<float>(),
+                           (int)batch_size, (int)num_heads, (int)seq_len, (int)seq_len,
+                           (int)qkv_head_sizes[0], (int)qkv_head_sizes[2], scale,
+                           mask, mask ? mask_steps : nullptr, false, &layout);
+            return;
+        }
+        else {
             const auto &input = inputs[0];
             const auto &bias = blobs.empty() ? inputs[2] : blobs.back();
             const auto *input_data = input.ptr<const float>();
@@ -601,13 +644,6 @@ class AttentionLayerImpl CV_FINAL : public AttentionLayer {
             }
         }
 
-        const float* mask = nullptr;
-        size_t mask_steps[4] = {0, 0, 0, 0};
-        if (hasMask(inputs.size())) {
-            const Mat& mask_mat = maskInput(inputs);
-            getMaskSteps(mask_mat, mask_steps);
-            mask = mask_mat.ptr<const float>();
-        }
         flashAttention(Q, K, V, outputs[0].ptr<float>(),
                        (int)batch_size, (int)num_heads, (int)seq_len, (int)seq_len,
                        (int)qkv_head_sizes[0], (int)qkv_head_sizes[2], scale, mask, mask_steps);
@@ -671,6 +707,13 @@ class AttentionLayerImpl CV_FINAL : public AttentionLayer {
         steps[3] = (dim_k == 1) ? 0 : 1;
     }
 
+    // One packed [input_hidden, Q|K|V] weight and one GEMM for all heads, read in place by the Arm flash
+    // kernel. RoPE rotates each head separately, so it keeps the per-head layout.
+    bool wideQKV() const
+    {
+        return gemmEngineEnabled() && flashAttentionEnabled() && !do_rotary;
+    }
+
     size_t num_heads;
     std::vector<size_t> qkv_hidden_sizes; // order: {qk_hidden_size, qk_hidden_size, v_hidden_size}
     float scale;
@@ -690,6 +733,7 @@ class AttentionLayerImpl CV_FINAL : public AttentionLayer {
     Mat packed_qkv_mlas;  // used instead of packed_weight when MLAS is available
     size_t packed_qkv_ofs[3] = {0, 0, 0}, packed_qkv_step[3] = {0, 0, 0};
     EngineGemmB engine_weight[3];  // Q, K, V projections packed for the core GEMM engine (Arm)
+    EngineGemmB engine_wide;       // or the whole Q|K|V weight as one slice, see wideQKV()
     std::vector<unsigned char> flash_scratch;
 
     FastGemmOpt opt;

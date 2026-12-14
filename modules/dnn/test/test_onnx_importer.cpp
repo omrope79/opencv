@@ -3873,6 +3873,50 @@ TEST_P(Test_ONNX_layers, Gelu)
     testONNXModels("gelu_approximation");
 }
 
+// tanh GELU written with Pow(x, 3), as in gelu_new, after a Gemm.
+TEST_P(Test_ONNX_layers, Gelu_pow_tanh)
+{
+    testONNXModels("gelu_pow_tanh", npy, 1e-6, 1e-5);
+}
+
+// Softmax over the last axis with -inf in some rows (a mask) and over an axis of length 1.
+TEST_P(Test_ONNX_layers, Softmax_last_axis)
+{
+    testONNXModels("softmax_last_axis_masked");
+    testONNXModels("softmax_last_axis_len1");
+}
+
+// GatherND with negative indices, with and without batch_dims.
+TEST_P(Test_ONNX_layers, GatherND_negative_indices)
+{
+    testONNXModels("gathernd_negative_indices");
+    testONNXModels("gathernd_negative_indices_batch_dims");
+}
+
+// Small and large tensors share buffers; the first inference sizes the buffers in the order
+// they are freed and the next ones run on a plan by size, which must give the same result.
+TEST_P(Test_ONNX_layers, Buffer_replan_sizes)
+{
+    if (backend != DNN_BACKEND_OPENCV || target != DNN_TARGET_CPU)
+        throw SkipTestException("the buffer plan is made by the CPU engine");
+    testONNXModelsRepeatedForward("buffer_replan");
+    testONNXModelsRepeatedForward("buffer_replan_sizes");
+
+    // An interior tensor read by name must survive the re-plan; q4 = x * 4.5 * 2.
+    Net net = readNetFromONNX(_tf("models/buffer_replan_sizes.onnx", required));
+    net.setPreferableBackend(backend);
+    net.setPreferableTarget(target);
+    Mat inp = blobFromNPY(_tf("data/input_buffer_replan_sizes.npy"));
+    Mat ref = inp * 4.5;
+    ref *= 2;
+    for (int i = 1; i <= 3; i++)
+    {
+        net.setInput(inp);
+        Mat out = net.forward("q4");
+        normAssert(ref, out, format("forward(q4) #%d", i).c_str(), 0, 0);
+    }
+}
+
 TEST_P(Test_ONNX_layers, OpenAI_CLIP_head)
 {
     testONNXModels("clip-vit-base-head");
