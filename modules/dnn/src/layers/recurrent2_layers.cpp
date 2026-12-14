@@ -9,7 +9,6 @@
 #include "cpu_kernels/fast_gemm.hpp"
 #include "cpu_kernels/mlas_gemm.hpp"
 #include "cpu_kernels/gemm_select.hpp"
-#include "cpu_kernels/lstm_kernels.hpp"
 #include "../net_impl.hpp"
 
 namespace cv
@@ -97,6 +96,10 @@ static void lstmCellFp32(float* g, int H, int j0, int nj, float forgetBias,
         h[j] = go[j]*tanhC[j];            // h_t = o_t * tanh(c_t)
 }
 
+// The batch-1 panel recurrence is measured on AArch64 only; other CPUs keep the 5.x path.
+#if CV_NEON && CV_NEON_AARCH64
+#define LSTM_BATCH1_PANELS 1
+
 // Recurrent weights for batch 1: each gate's H rows padded to a multiple of 16 and stored as
 // 16-row panels laid out [k][16], so the per-step GEMV reads them in order.
 static void packPanels16(const Mat& Wh, int H, std::vector<float>& dst)
@@ -112,6 +115,38 @@ static void packPanels16(const Mat& Wh, int H, std::vector<float>& dst)
             p[k * 16] = w[k];
     }
 }
+
+// dst[r] += W[r] . h for r in [0, nrows), W given as 16-row panels laid out [k][16].
+static void gemvPanels16(const float* h, const float* wp, int K, int nrows, float* dst)
+{
+    for (int r = 0; r < nrows; r += 16, wp += (size_t)16 * K)
+    {
+        const float* w = wp;
+        v_float32x4 a0 = v_setzero_f32(), a1 = a0, a2 = a0, a3 = a0, b0 = a0, b1 = a0, b2 = a0, b3 = a0;
+        int k = 0;
+        for (; k + 2 <= K; k += 2, w += 32)
+        {
+            const v_float32x4 h0 = v_setall_f32(h[k]), h1 = v_setall_f32(h[k + 1]);
+            a0 = v_fma(v_load(w),      h0, a0); a1 = v_fma(v_load(w + 4),  h0, a1);
+            a2 = v_fma(v_load(w + 8),  h0, a2); a3 = v_fma(v_load(w + 12), h0, a3);
+            b0 = v_fma(v_load(w + 16), h1, b0); b1 = v_fma(v_load(w + 20), h1, b1);
+            b2 = v_fma(v_load(w + 24), h1, b2); b3 = v_fma(v_load(w + 28), h1, b3);
+        }
+        if (k < K)
+        {
+            const v_float32x4 h0 = v_setall_f32(h[k]);
+            a0 = v_fma(v_load(w),      h0, a0); a1 = v_fma(v_load(w + 4),  h0, a1);
+            a2 = v_fma(v_load(w + 8),  h0, a2); a3 = v_fma(v_load(w + 12), h0, a3);
+        }
+        float out[16];
+        v_store(out,      v_add(a0, b0)); v_store(out + 4,  v_add(a1, b1));
+        v_store(out + 8,  v_add(a2, b2)); v_store(out + 12, v_add(a3, b3));
+        const int n = std::min(16, nrows - r);
+        for (int i = 0; i < n; i++)
+            dst[r + i] += out[i];
+    }
+}
+#endif
 
 class LSTM2LayerImpl CV_FINAL : public LSTM2Layer
 {
@@ -137,6 +172,7 @@ class LSTM2LayerImpl CV_FINAL : public LSTM2Layer
     bool defaultActivations;          // sigmoid/tanh/tanh: the gate math can take the fast path
     ActivationFunc sigmoidFn, tanhFn; // dispatched kernels used by the fast gate path
 
+    bool useAVX, useAVX2, useSVE, useNEON;
     bool constWeights;              // W/R/B are graph constants -> transform them once
     bool weightsPacked;             // whether the cached transform has been built
     std::vector<Mat> weightBlobs;   // cached transformed weights: [Wx, Wh, bias, (pI,pF,pO)]
@@ -189,6 +225,10 @@ class LSTM2LayerImpl CV_FINAL : public LSTM2Layer
 
             constWeights = params.get<bool>("const_weights", false);
             weightsPacked = false;
+            useAVX  = checkHardwareSupport(CPU_AVX);
+            useAVX2 = checkHardwareSupport(CPU_AVX2);
+            useSVE  = checkHardwareSupport(CPU_SVE);
+            useNEON = checkHardwareSupport(CPU_NEON);
             gemmOpt.init();
             sigmoidFn = getActivationFunc(ACTIV_SIGMOID);
             tanhFn = getActivationFunc(ACTIV_TANH);
@@ -343,13 +383,40 @@ class LSTM2LayerImpl CV_FINAL : public LSTM2Layer
             return gatesAll;
         }
 
+        // dst[r] += Wh.row(row0 + r) . h for r in [0, nrows): fastGEMM1T for the CPU, cv::gemm otherwise.
+        void recurrentGemv(const float* h, const Mat& Wh, int row0, int nrows, float* dst) const
+        {
+            const float* w = Wh.ptr<float>(row0);
+            const size_t wstep = Wh.step1();
+            const int K = Wh.cols;
+#if CV_TRY_AVX2
+            if (useAVX2 && K >= 8) { opt_AVX2::fastGEMM1T(h, w, wstep, dst, dst, nrows, K); return; }
+#endif
+#if CV_TRY_AVX
+            if (useAVX && K >= 8) { opt_AVX::fastGEMM1T(h, w, wstep, dst, dst, nrows, K); return; }
+#endif
+#if CV_TRY_SVE
+            if (useSVE) { opt_SVE::fastGEMM1T(h, w, wstep, dst, dst, nrows, K); return; }
+#endif
+#if CV_TRY_NEON
+            if (useNEON && K >= 4) { opt_NEON::fastGEMM1T(h, w, wstep, dst, dst, nrows, K); return; }
+#endif
+            Mat hrow(1, K, CV_32F, (void*)h), wrows(nrows, K, CV_32F, (void*)w, wstep * sizeof(float));
+            Mat drow(1, nrows, CV_32F, dst);
+            gemm(hrow, wrows, 1, drow, 1, drow, GEMM_2_T);
+        }
+
         // Batch-1 fp32 recurrence, one parallel_for_ per timestep; each task owns a hidden-unit chunk of one direction (its four gate rows, c and h).
         void forwardStepParallel(int numDirs, int chunksPerDir, std::vector<Mat>& gatesAll, const Mat& h0All,
                                  const Mat& c0All, Mat& hOutAll, Mat& cOut) const
         {
             const int H = numHidden, T = seqLenth;
+#ifdef LSTM_BATCH1_PANELS
             const int chunk = alignSize((H + chunksPerDir - 1) / chunksPerDir, 16);  // whole 16-row panels
             const int Hp = alignSize(H, 16), K = weightBlobs[1].cols;
+#else
+            const int chunk = ((H + chunksPerDir - 1) / chunksPerDir + 7) & ~7;  // multiple of fastGEMM1T's 8-row block
+#endif
             const int ntasks = numDirs * chunksPerDir;
             Mat cState = c0All.clone();                                 // numDirs x H, each task updates its own slice
             Mat cOutRows = produceCellOutput ? cOut.reshape(1, T) : Mat();  // T x (numDirs*H)
@@ -370,8 +437,14 @@ class LSTM2LayerImpl CV_FINAL : public LSTM2Layer
                         // h_{t-1} is the previous step's row of hOutAll, complete since the last parallel_for_ returned
                         const float* hPrev = t == 0 ? h0All.ptr<float>(d) : hOutAll.ptr<float>(rev ? ts + 1 : ts - 1) + d*H;
                         float* g = gatesAll[d].ptr<float>(ts);
+#ifdef LSTM_BATCH1_PANELS
                         for (int k = 0; k < 4; k++)
                             gemvPanels16(hPrev, panelWh[d].data() + (size_t)(k*Hp + j0) * K, K, nj, g + k*H + j0);
+#else
+                        Mat Wh = weightBlobs[1].rowRange(d * 4*H, (d + 1) * 4*H);
+                        for (int k = 0; k < 4; k++)
+                            recurrentGemv(hPrev, Wh, k*H + j0, nj, g + k*H + j0);
+#endif
 
                         lstmCellFp32(g, H, j0, nj, forgetBias, sigmoidFn, tanhFn,
                                      cState.ptr<float>(d) + j0, hOutAll.ptr<float>(ts) + d*H + j0, tanhC.data());
@@ -445,12 +518,19 @@ class LSTM2LayerImpl CV_FINAL : public LSTM2Layer
                     fastGemm(false, batchSize, Wh.rows, Wh.cols, 1.f, hInternal.ptr<float>(), Wh.cols,
                              packedWh[i].data(), 1.f, gates.ptr<float>(), Wh.rows, opt);
                 }
+#ifdef LSTM_BATCH1_PANELS
                 else if (dtype == CV_32F && batchSize == 1 && (int)panelWh.size() == numDirs)
                 {
                     const int H = numHidden, Hp = alignSize(H, 16);
                     for (int k = 0; k < 4; k++)
                         gemvPanels16(hInternal.ptr<float>(), panelWh[i].data() + (size_t)k * Hp * Wh.cols,
                                      Wh.cols, H, gates.ptr<float>() + k * H);
+                }
+#endif
+                else if (dtype == CV_32F)
+                {
+                    for (int n = 0; n < hInternal.rows; n++)
+                        recurrentGemv(hInternal.ptr<float>(n), Wh, 0, Wh.rows, gates.ptr<float>(n));
                 }
                 else
                 {
@@ -617,6 +697,7 @@ class LSTM2LayerImpl CV_FINAL : public LSTM2Layer
             const bool fp32 = input[0].type() == CV_32F && h0All.isContinuous() && c0All.isContinuous();
             const bool fastGates = fp32 && defaultActivations && !usePeephole && !useCellClip;
 
+#ifdef LSTM_BATCH1_PANELS
             // Batch 1: Wh as 16-row panels, packed once (packWeights clears them when the weights change).
             if (fp32 && batchSize == 1 && panelWh.empty())
             {
@@ -625,10 +706,14 @@ class LSTM2LayerImpl CV_FINAL : public LSTM2Layer
                 for (int d = 0; d < numDirs; d++)
                     packPanels16(weightBlobs[1].rowRange(d * N, (d + 1) * N), numHidden, panelWh[d]);
             }
-            // Split each direction across threads at every step only when a step is large enough
-            // (>= 1M multiply-adds) to pay for one parallel_for_ per step.
+            // Split a step across threads only from 1M multiply-adds; below that the per-step
+            // parallel_for_ costs more than the step.
+            const bool splitSteps = (int64)4 * numHidden * weightBlobs[1].cols >= (1 << 20);
+#else
+            const bool splitSteps = numHidden >= 128;
+#endif
             int chunksPerDir = 1;
-            if (fastGates && batchSize == 1 && (int64)4 * numHidden * weightBlobs[1].cols >= (1 << 20))
+            if (fastGates && batchSize == 1 && splitSteps)
                 chunksPerDir = std::min(numHidden / 64, std::max(1, std::min(getNumThreads(), 8) / numDirs));
             if (chunksPerDir >= 2)
                 forwardStepParallel(numDirs, chunksPerDir, gatesAll, h0All, c0All, hOutAll, cOut);
