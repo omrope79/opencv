@@ -31,6 +31,16 @@ void convInt8Block(const void* inp_, const void* residual_,
                     CV_CPU_DISPATCH_MODES_ALL);
 }
 
+bool convInt8DepthwiseDot(const void* inp, const void* residual, void* out, const ConvState& cs,
+                          const void* weights, Mat& dwWeights, const int* bias, const int* biasVNNI,
+                          const float* multiplier, int inp_zp, int out_zp, const int8_t* activLUT,
+                          bool inputIsU8, bool int32Out)
+{
+    CV_CPU_DISPATCH(convInt8DepthwiseDot, (inp, residual, out, cs, weights, dwWeights, bias, biasVNNI,
+                                           multiplier, inp_zp, out_zp, activLUT, inputIsU8, int32Out),
+                    CV_CPU_DISPATCH_MODES_ALL);
+}
+
 void fastConvVNNI( const int8_t* weights, size_t wstep, const int* bias,
                    const uint8_t* rowbuf, int* output, const int* outShape,
                    int blockSize, int vecsize, int vecsize_aligned, int outZp,
